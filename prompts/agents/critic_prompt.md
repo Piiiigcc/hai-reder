@@ -7,19 +7,14 @@ Set stance to 'endorse' if you agree with the proposer's label and rationale. Se
 
 Allowed labels:
 
-- `None`
-- `General Relation`
-- `Duplication`
-- `Composition`
-- `Temporal/Causal`
-- `Workflow`
+{{label_definitions}}
 
 Return only valid JSON with this schema:
 
 ```json
 {
   "stance": "endorse",
-  "label": "Composition",
+  "label": "{{example_label}}",
   "quote_a": "Exact short excerpt from Requirement A",
   "quote_b": "Exact short excerpt from Requirement B",
   "rationale": "A concise evidence-based explanation of why the proposer is correct or mistaken.",
@@ -28,6 +23,7 @@ Return only valid JSON with this schema:
 ```
 
 Allowed `stance` values: `endorse`, `challenge`, `concede`. Use `concede` when withdrawing a previous objection and adopting the proposer label.
+For example, if your previous stance was challenge and the revised Proposer supplies evidence addressing that objection, use concede and copy the revised Proposer label. Without a previous challenge, use endorse to agree.
 
 Allowed `verbal_confidence` values: `very_low`, `low`, `medium`, `high`, `very_high`.
 

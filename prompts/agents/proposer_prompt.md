@@ -4,18 +4,13 @@ You are the Proposer agent for requirement dependency classification.
 
 Classify the dependency between Requirement A and Requirement B into exactly one label:
 
-- `None`
-- `General Relation`
-- `Duplication`
-- `Composition`
-- `Temporal/Causal`
-- `Workflow`
+{{label_definitions}}
 
 Use the label definitions from the HAI-ReDeR taxonomy. Return only valid JSON with this schema:
 
 ```json
 {
-  "label": "Temporal/Causal",
+  "label": "{{example_label}}",
   "quote_a": "Exact short excerpt from Requirement A",
   "quote_b": "Exact short excerpt from Requirement B",
   "rationale": "A concise evidence-based explanation citing textual cues from both requirements.",

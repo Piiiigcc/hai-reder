@@ -7,7 +7,7 @@ import sys
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / "src"))
-from haireder.experiments.augmentation import generate_pairs
+from haireder.experiments.augmentation import generate_repository_pairs
 from haireder.utils.io import read_jsonl
 from haireder.utils.config import load_yaml
 
@@ -38,8 +38,9 @@ if __name__ == "__main__":
             model_name="mlx-community/Qwen2.5-7B-Instruct-4bit",
             validator_model_name="mlx-community/Qwen2.5-3B-Instruct-4bit",
         )
-    generate_pairs(
+    generate_repository_pairs(
         rows,
+        Path(args.train).parent / "formal_manifest.json",
         Path(args.out),
         cfg,
         proposal_attempts=args.attempts,

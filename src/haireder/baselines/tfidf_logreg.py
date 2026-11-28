@@ -9,7 +9,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import active_labels
 
 
 def pair_to_text(row: dict[str, Any]) -> str:
@@ -88,7 +88,7 @@ class TfidfLogRegBaseline:
         trained_labels = [str(label) for label in self.pipeline.named_steps["logreg"].classes_]
         outputs: list[dict[str, Any]] = []
         for row, label, proba in zip(rows, predicted, probabilities):
-            proba_by_label = {candidate: 0.0 for candidate in LABELS}
+            proba_by_label = {candidate: 0.0 for candidate in active_labels()}
             for trained_label, value in zip(trained_labels, proba):
                 proba_by_label[str(trained_label)] = float(value)
             confidence = max(proba_by_label.values()) if proba_by_label else 0.0

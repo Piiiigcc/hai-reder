@@ -11,7 +11,7 @@ import random
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 from haireder.data.formal import file_hash
-from haireder.taxonomy import LABELS, load_taxonomy
+from haireder.taxonomy import NO_LINK
 from haireder.utils.config import load_yaml
 from haireder.utils.io import read_jsonl, write_json, write_text
 
@@ -20,19 +20,18 @@ def timestamp(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
-def verify(directory, random_dir):
-    cfg = load_yaml("configs/dataset/formal_6repos.yaml")
-    taxonomy = load_taxonomy()
+def verify(directory, random_dir=None):
     manifest = json.loads((directory / "formal_manifest.json").read_text())
     for path, value in manifest["inputs"].items():
         assert file_hash(ROOT / path) == value, path
     for name, value in manifest["artifacts"].items():
         assert file_hash(directory / name) == value, name
     rows = read_jsonl(directory / "formal_pairs.jsonl")
-    random_rows = read_jsonl(random_dir / "formal_pairs.jsonl")
-    random_manifest = json.loads((random_dir / "formal_manifest.json").read_text())
-    for name, value in random_manifest["artifacts"].items():
-        assert file_hash(random_dir / name) == value, name
+    random_rows = read_jsonl(random_dir / "formal_pairs.jsonl") if random_dir else []
+    if random_dir:
+        random_manifest = json.loads((random_dir / "formal_manifest.json").read_text())
+        for name, value in random_manifest["artifacts"].items():
+            assert file_hash(random_dir / name) == value, name
     assert len({r["pair_id"] for r in rows}) == len(rows)
     cohort = {(r["repo"], r[k]["id"]) for r in rows for k in ("issue_i", "issue_j")}
     all_endpoints = cohort | {
@@ -40,33 +39,40 @@ def verify(directory, random_dir):
     }
     issues = {}
     recorded = defaultdict(set)
-    with (ROOT / cfg["raw_sources"]["creation_history"]).open() as f:
+    known = set()
+    edge_labels = defaultdict(set)
+    history = ROOT / manifest["creation_snapshot"]
+    with history.open() as f:
         for line in f:
             r = json.loads(line)
-            key = (r["source"], r["issue_key"])
-            if key in all_endpoints:
-                issues[key] = r
-                recorded[key].update(r["recorded_targets"])
+            repo, source = r["source"], r["issue_key"]
+            if (repo, source) not in all_endpoints:
+                continue
+            issues[repo, source] = r
+            for link in r["recorded_links"]:
+                target, label = link["target"], link["label"]
+                recorded[repo, source].add(target)
+                known.add((repo, source, target))
+                if label is None:
+                    continue
+                if link["symmetric"] or label == "Relate":
+                    left, right = sorted((source, target))
+                else:
+                    left, right = (
+                        (source, target)
+                        if link["direction"] == "outward"
+                        else (target, source)
+                    )
+                edge_labels[repo, left, right].add(label)
     assert set(issues) == all_endpoints
-    raw = json.loads((ROOT / cfg["raw_sources"]["processed_pairs_json"]).read_text())
-    edge_labels = defaultdict(set)
-    known = set()
-    for e in raw["dependency_pairs"]:
-        key = (e["source_source"], e["source_issue_key"], e["target_issue_key"])
-        if e["source_source"] != e["target_source"]:
-            continue
-        known.add(key)
-        edge_labels[key].add(
-            taxonomy.normalized_dependency_type_to_label[e["dependency_type"]]
-        )
-    del raw
+    vocabularies = manifest["repository_label_definitions"]
     grouped = defaultdict(Counter)
     by_split = defaultdict(Counter)
     by_repo = defaultdict(Counter)
     cross = {}
     historical_negative = Counter()
     independent_positive = set()
-    start = datetime(2018, 1, 11, tzinfo=timezone.utc)
+    start = timestamp(manifest["windows"][0]["start_at"])
     for i, w in enumerate(manifest["windows"]):
         assert w["window"] == f"W{i + 1}" and timestamp(
             w["start_at"]
@@ -76,7 +82,7 @@ def verify(directory, random_dir):
     for r in rows:
         repo = r["repo"]
         a, b = (r[k]["id"] for k in ("issue_i", "issue_j"))
-        assert a != b
+        assert a != b and r["label"] in vocabularies[repo]
         available = max(timestamp(r[k]["created"]) for k in ("issue_i", "issue_j"))
         index = (available - start).days // 14 + 1
         assert (
@@ -106,7 +112,7 @@ def verify(directory, random_dir):
         unordered = (repo, *sorted((a, b)))
         assert cross.setdefault(unordered, r["split"]) == r["split"]
         raw_link = b in recorded[repo, a] or a in recorded[repo, b]
-        if r["label"] == "None":
+        if r["label"] == NO_LINK:
             assert (
                 not raw_link and (repo, a, b) not in known and (repo, b, a) not in known
             )
@@ -123,39 +129,42 @@ def verify(directory, random_dir):
                     == "current_and_prior_repository_requirements"
                 )
         else:
-            assert raw_link and edge_labels[repo, a, b] == {r["label"]}
+            assert raw_link and (
+                edge_labels[repo, a, b] & vocabularies[repo].keys()
+            ) == {r["label"]}
             independent_positive.add(unordered)
         grouped[repo, r["window"]][r["label"]] += 1
         by_repo[repo][r["label"]] += 1
         by_split[r["split"]][r["label"]] += 1
     for key, counts in grouped.items():
-        assert counts["None"] * 2 == sum(counts.values()), key
+        assert counts[NO_LINK] * 2 == sum(counts.values()), key
     for split in by_split:
         assert read_jsonl(directory / f"formal_{split}.jsonl") == [
             r for r in rows if r["split"] == split
         ]
-    assert file_hash(directory / "formal_test.jsonl") == file_hash(
-        random_dir / "formal_test.jsonl"
-    )
-    assert len(random_rows) == len(rows) and len(
-        {r["pair_id"] for r in random_rows}
-    ) == len(random_rows)
-    assert Counter(
-        (r["repo"], r["window"], r["label"]) for r in random_rows
-    ) == Counter((r["repo"], r["window"], r["label"]) for r in rows)
-    assert {r["pair_id"] for r in random_rows if r["is_positive"]} == {
-        r["pair_id"] for r in rows if r["is_positive"]
-    }
-    for r in random_rows:
-        if r["label"] == "None" and r["split"] != "test":
-            a, b = (r[k]["id"] for k in ("issue_i", "issue_j"))
-            assert (
-                r["negative_mining"]["backend"] == "random"
-                and (r["repo"], a, b) not in known
-                and (r["repo"], b, a) not in known
-                and b not in recorded[r["repo"], a]
-                and a not in recorded[r["repo"], b]
-            )
+    if random_dir:
+        assert file_hash(directory / "formal_test.jsonl") == file_hash(
+            random_dir / "formal_test.jsonl"
+        )
+        assert len(random_rows) == len(rows) and len(
+            {r["pair_id"] for r in random_rows}
+        ) == len(random_rows)
+        assert Counter(
+            (r["repo"], r["window"], r["label"]) for r in random_rows
+        ) == Counter((r["repo"], r["window"], r["label"]) for r in rows)
+        assert {r["pair_id"] for r in random_rows if r["is_positive"]} == {
+            r["pair_id"] for r in rows if r["is_positive"]
+        }
+        for r in random_rows:
+            if r["label"] == NO_LINK and r["split"] != "test":
+                a, b = (r[k]["id"] for k in ("issue_i", "issue_j"))
+                assert (
+                    r["negative_mining"]["backend"] == "random"
+                    and (r["repo"], a, b) not in known
+                    and (r["repo"], b, a) not in known
+                    and b not in recorded[r["repo"], a]
+                    and a not in recorded[r["repo"], b]
+                )
     return dict(
         pairs=len(rows),
         unique_ids=len(rows),
@@ -168,6 +177,8 @@ def verify(directory, random_dir):
         historical_endpoint_negatives=dict(historical_negative),
         split_classes=dict(by_split),
         repo_classes=dict(by_repo),
+        label_availability=manifest["label_availability"],
+        repository_reports=manifest["repository_reports"],
         raw_and_clean_link_violations=0,
         creation_text_mismatches=0,
         cross_split_pairs=0,
@@ -186,7 +197,7 @@ def similarity_probe(directory, sample_size, seed=42):
 
     torch.set_num_threads(2)
     rows = [
-        r for r in read_jsonl(directory / "formal_pairs.jsonl") if r["label"] == "None"
+        r for r in read_jsonl(directory / "formal_pairs.jsonl") if r["label"] == NO_LINK
     ]
     sample = random.Random(seed).sample(
         sorted(rows, key=lambda r: r["pair_id"]), sample_size
@@ -224,8 +235,15 @@ def table(report):
     parts = [
         "# Cohort counts",
         "",
-        "Counts refer to ordered issue pairs in the frozen paper cohort. The None column counts sampled pairs without a recorded link.",
+        "Counts refer to ordered issue pairs in the frozen paper cohort. No-Link counts sampled pairs without a recorded link.",
         "",
+    ]
+    labels = [
+        NO_LINK,
+        *sorted(
+            {k for counts in report["repo_classes"].values() for k in counts}
+            - {NO_LINK}
+        ),
     ]
     for name, key in (
         ("Temporal splits", "split_classes"),
@@ -235,8 +253,8 @@ def table(report):
             [
                 f"## {name}",
                 "",
-                "| Cohort | " + " | ".join(LABELS) + " | Total |",
-                "| --- |" + " ---: |" * (len(LABELS) + 1),
+                "| Cohort | " + " | ".join(labels) + " | Total |",
+                "| --- |" + " ---: |" * (len(labels) + 1),
             ]
         )
         for group, counts in report[key].items():
@@ -244,7 +262,7 @@ def table(report):
                 "| "
                 + group
                 + " | "
-                + " | ".join(str(counts.get(k, 0)) for k in LABELS)
+                + " | ".join(str(counts.get(k, 0)) for k in labels)
                 + f" | {sum(counts.values())} |"
             )
         parts.append("")
@@ -255,7 +273,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", type=Path, default=ROOT / "data/processed/splits")
     p.add_argument(
-        "--random-data", type=Path, default=ROOT / "data/processed/splits/formal_random"
+        "--random-data",
+        type=Path,
+        help="Optional separate random-negative diagnostic cohort",
     )
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--table", type=Path)

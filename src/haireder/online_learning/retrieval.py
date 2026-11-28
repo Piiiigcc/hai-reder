@@ -43,6 +43,7 @@ def _apply_role_ranking(
     if role == "proposer":
         scored_records.sort(
             key=lambda x: (
+                x[0].get("validated") is not False,
                 1 if x[0].get("partition") == "recency" else 0,
                 1 if x[0].get("confidence_region") == "high" else 0,
                 float(x[0].get("confidence") or x[0].get("original_confidence") or 0.0),
@@ -54,6 +55,7 @@ def _apply_role_ranking(
     elif role == "critic":
         scored_records.sort(
             key=lambda x: (
+                x[0].get("validated") is not False,
                 1 if x[0].get("partition") == "difficulty" else 0,
                 float(x[0].get("difficulty_score") or 0.0),
                 1 if x[0].get("analyst_status") == "corrected" else 0,
@@ -65,6 +67,7 @@ def _apply_role_ranking(
     elif role == "judge":
         scored_records.sort(
             key=lambda x: (
+                x[0].get("validated") is not False,
                 1 if x[0].get("has_transcript") else 0,
                 x[1],
                 int(x[0].get("pool_sequence") or 0),
@@ -172,7 +175,7 @@ def format_examples_for_role(
                 f"Example {idx}:\n"
                 f"Requirement A: {issue_i.get('text', '(no text)')}\n"
                 f"Requirement B: {issue_j.get('text', '(no text)')}\n"
-                f"Label: {label}\n"
+                f"Label: {label} ({ex.get('label_source') or 'historical'})\n"
                 f"Debate Transcript:\n{transcript_block}"
             )
         else:

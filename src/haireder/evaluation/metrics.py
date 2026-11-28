@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, precision_recall_fscore_support
 
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import active_labels
 
 
 def _safe_float(value: Any) -> float | None:
@@ -83,7 +83,7 @@ def compute_metrics(
     compute_ece: bool = False,
 ) -> dict[str, Any]:
     """Compute classification and confidence metrics from prediction rows."""
-    labels = labels or LABELS
+    labels = labels or active_labels()
     gold = [row["gold_label"] for row in predictions]
     pred = [row["predicted_label"] for row in predictions]
     if any(label not in labels for label in [*gold, *pred]):
@@ -97,10 +97,14 @@ def compute_metrics(
             "count": 0,
             "accuracy": None,
             "macro_f1": None,
+            "macro_precision": None,
+            "macro_recall": None,
             "per_class": {},
             "label_counts": {},
             "prediction_counts": {},
-            "calibration_status": "not_requested" if not compute_ece else "confidence_unavailable",
+            "calibration_status": (
+                "not_requested" if not compute_ece else "confidence_unavailable"
+            ),
         }
 
     present_gold_labels = [label for label in labels if label in set(gold)]
@@ -135,7 +139,13 @@ def compute_metrics(
         "count": len(predictions),
         "accuracy": accuracy_score(gold, pred),
         "macro_f1": float(macro_f1),
-        "observed_macro_f1": float(f1_score(gold, pred, labels=present_gold_labels, average="macro", zero_division=0)),
+        "macro_precision": float(np.mean(precision)),
+        "macro_recall": float(np.mean(recall)),
+        "observed_macro_f1": float(
+            f1_score(
+                gold, pred, labels=present_gold_labels, average="macro", zero_division=0
+            )
+        ),
         "labels_evaluated_for_macro_f1": list(labels),
         "per_class": per_class,
         "label_counts": dict(sorted(Counter(gold).items())),
@@ -182,26 +192,38 @@ def render_metrics_markdown(report: dict[str, Any], title: str = "Evaluation Met
                 f"- Count: `{metrics['count']}`",
                 f"- Accuracy: `{metrics['accuracy']}`",
                 f"- Macro-F1: `{metrics['macro_f1']}`",
-                f"- Gold label counts: `{metrics['label_counts']}`",
-                f"- Prediction counts: `{metrics['prediction_counts']}`",
-                "",
-                "| Label | Precision | Recall | F1 | Support | Status |",
-                "|---|---:|---:|---:|---:|---|",
             ]
         )
-        if metrics.get("ece") is not None:
-            insert_at = len(lines) - 4
-            lines.insert(insert_at, f"- ECE: `{metrics.get('ece')}`")
-        for label, values in metrics["per_class"].items():
-            lines.append(
-                f"| `{label}` | {values['precision']} | {values['recall']} | "
-                f"{values['f1']} | {values['support']} | {values['status']} |"
+        for key, label in (
+            ("label_counts", "Gold label counts"),
+            ("prediction_counts", "Prediction counts"),
+            ("ece", "ECE"),
+        ):
+            if metrics.get(key) is not None:
+                lines.append(f"- {label}: `{metrics[key]}`")
+        if "per_class" in metrics:
+            lines.extend(
+                [
+                    "",
+                    "| Label | Precision | Recall | F1 | Support | Status |",
+                    "|---|---:|---:|---:|---:|---|",
+                ]
             )
+            for label, values in metrics["per_class"].items():
+                lines.append(
+                    f"| `{label}` | {values['precision']} | {values['recall']} | "
+                    f"{values['f1']} | {values['support']} | {values['status']} |"
+                )
         lines.append("")
 
-    append_section("Overall", report["overall"])
+    overall = report["overall"]
+    append_section("Overall", overall)
+    if "final_categories" in overall:
+        append_section("Overall final categories", overall["final_categories"])
     for split, metrics in report.get("by_split", {}).items():
         append_section(f"Split: {split}", metrics)
+        if "final_categories" in metrics:
+            append_section(f"Final categories for {split}", metrics["final_categories"])
     return "\n".join(lines)
 
 

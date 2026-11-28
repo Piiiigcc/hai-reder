@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import random
 
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import LABELS, active_labels
 from haireder.utils.io import read_jsonl, write_json, write_jsonl
 
 
@@ -39,6 +39,7 @@ FIELDS = (
     "model_rationale",
     "accepted_label",
     "preserves_relation",
+    "plausible_pair",
     "reviewer",
     "reviewed_at",
     "rationale",
@@ -72,7 +73,7 @@ def review_queue(
     directory, batch_id, kind, rows, *, seeds=None, sample_size=None, seed=42
 ):
     """Create once; a resumed run can never overwrite an analyst's entries."""
-    if kind not in ("augmentation", "low", "medium", "online_intake"):
+    if kind not in ("augmentation", "low", "medium", "high_audit", "online_intake"):
         raise ValueError(f"Unknown review kind {kind}")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -106,7 +107,7 @@ def review_queue(
             )
         if kind == "low":
             item["model_rationale"] = low_review_rationales(row)
-        if kind == "medium":
+        if kind in {"medium", "high_audit"}:
             turn = row.get("transcript", {}).get("judge", {}).get("parsed_output") or {}
             item.update(
                 proposed_label=row["predicted_label"],
@@ -124,13 +125,17 @@ def review_queue(
         "sample_size": len(batch),
         "sampling_seed": seed if sample_size is not None else None,
         "content_hash": fingerprint(batch),
+        "allowed_labels": active_labels(),
     }
     manifest_path = directory / "batch.json"
-    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
-        raise ValueError(
-            f"Review batch changed at {directory}. Preserve the old reviews and select a new run."
-        )
-    if not manifest_path.exists():
+    if manifest_path.exists():
+        existing = json.loads(manifest_path.read_text())
+        existing.setdefault("allowed_labels", LABELS)
+        if existing != manifest:
+            raise ValueError(
+                f"Review batch changed at {directory}. Preserve the old reviews and select a new run."
+            )
+    else:
         write_json(manifest_path, manifest)
     evidence = directory / "items.jsonl"
     if (
@@ -164,7 +169,8 @@ def read_decisions(path, *, require_all=True):
     seen = set()
     with path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
-        if reader.fieldnames != list(FIELDS):
+        legacy = [f for f in FIELDS if f != "plausible_pair"]
+        if reader.fieldnames not in (list(FIELDS), legacy):
             raise ValueError("Review CSV header mismatch")
         for row in reader:
             key = row["pair_id"]
@@ -178,10 +184,11 @@ def read_decisions(path, *, require_all=True):
             ):
                 raise ValueError(f"Duplicate, unbound or edited review input for {key}")
             seen.add(key)
-            if not any(row[k].strip() for k in FIELDS[10:]):
+            if not any((row.get(k) or "").strip() for k in FIELDS[10:]):
                 continue
             if (
-                row["accepted_label"] not in LABELS
+                row["accepted_label"]
+                not in manifest.get("allowed_labels", active_labels())
                 or not row["reviewer"].strip()
                 or not row["rationale"].strip()
             ):
@@ -189,11 +196,11 @@ def read_decisions(path, *, require_all=True):
             stamp = datetime.fromisoformat(row["reviewed_at"].replace("Z", "+00:00"))
             if stamp.tzinfo is None:
                 raise ValueError(f"Review timestamp requires offset for {key}")
-            if item["kind"] == "augmentation" and row[
-                "preserves_relation"
-            ].lower() not in {"yes", "no"}:
-                raise ValueError(f"Enter yes or no for preserves_relation on {key}")
-            decisions[key] = {k: row[k] for k in (*FIELDS[:4], *FIELDS[10:])}
+            if item["kind"] == "augmentation":
+                for field in ("preserves_relation", "plausible_pair"):
+                    if (row.get(field) or "").strip().lower() not in {"yes", "no"}:
+                        raise ValueError(f"Enter yes or no for {field} on {key}")
+            decisions[key] = {k: row.get(k, "") for k in (*FIELDS[:4], *FIELDS[10:])}
     if seen != set(items):
         raise ValueError("Review CSV rows differ from the bound batch")
     if require_all and len(decisions) != len(items):
@@ -237,3 +244,57 @@ def import_independent_decisions(intake, low_queue):
             ),
         )
     return len(notes)
+
+
+def augmentation_quality(directory):
+    """Summarize a mutable annotation sheet against its immutable generated sample."""
+    directory = Path(directory)
+    balance = directory / "balance.json"
+    sheet = directory / "human_review/review.csv"
+    result = {"balance": json.loads(balance.read_text()) if balance.exists() else None}
+    if not sheet.exists():
+        return dict(result, status="no_sample")
+    batch = json.loads((sheet.parent / "batch.json").read_text())
+    decisions = read_decisions(sheet, require_all=False)
+    if batch["population"] == 0:
+        return dict(result, status="no_qualified_pairs", sampled=0, completed=0)
+    qualified = {
+        r["pair_id"]: r["label"] for r in read_jsonl(directory / "qualified.jsonl")
+    }
+    if set(decisions) - qualified.keys():
+        raise ValueError(
+            "Paper augmentation review must sample qualified training pairs"
+        )
+    count = len(decisions)
+    return dict(
+        result,
+        status="complete" if count == batch["sample_size"] else "pending",
+        sampled=batch["sample_size"],
+        completed=count,
+        population=batch["population"],
+        sample_fingerprint=batch["content_hash"],
+        decisions_fingerprint=fingerprint(decisions),
+        relation_preservation_rate=(
+            sum(
+                r["preserves_relation"].strip().lower() == "yes"
+                for r in decisions.values()
+            )
+            / count
+            if count
+            else None
+        ),
+        plausibility_rate=(
+            sum(
+                r["plausible_pair"].strip().lower() == "yes" for r in decisions.values()
+            )
+            / count
+            if count
+            else None
+        ),
+        label_correctness_rate=(
+            sum(r["accepted_label"] == qualified[k] for k, r in decisions.items())
+            / count
+            if count
+            else None
+        ),
+    )

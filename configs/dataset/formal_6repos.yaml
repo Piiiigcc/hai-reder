@@ -1,11 +1,11 @@
 run_id: formal_6repos
-data_version: public_jira_creation_history_v2
+data_version: public_jira_issue_link_snapshot_v3
 project_root: .
 
 raw_sources:
   public_jira_zip: "data/raw/public_jira/2025-06-23 ThePublicJiraDataset.zip"
   processed_pairs_json: "data/processed/public_jira/requirement_pairs_dependencies_clean.json"
-  creation_history: data/processed/public_jira/formal_creation_history.jsonl
+  creation_history: data/processed/public_jira/formal_issue_link_snapshot.jsonl
   mongo_uri: "mongodb://localhost:27017"
   mongo_database: null
 

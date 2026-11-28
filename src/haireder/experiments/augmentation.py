@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 import json
+import math
 from pathlib import Path
 import random
 
@@ -9,7 +10,7 @@ from haireder.augmentation.llm_wiring import (
     build_llm_components,
     resolve_augmentation_config,
 )
-from haireder.taxonomy import LABELS, load_taxonomy
+from haireder.taxonomy import NO_LINK, active_labels, active_taxonomy
 from haireder.utils.config import resolve_path
 from haireder.utils.io import read_jsonl, write_json, write_jsonl
 from .review import fingerprint, review_queue
@@ -60,6 +61,11 @@ def generate_pairs(
             prefix + "validation_prompt_template", cfg["validation_prompt_template"]
         )
     ).read_text()
+    vocabulary = active_labels()
+    repository_scoped = NO_LINK in vocabulary
+    target_fraction = cfg.get("target_class_fraction", 1.0)
+    if not 0 < target_fraction <= 1:
+        raise ValueError("Augmentation target class fraction must be in (0, 1]")
     identity = fingerprint(
         [
             rows,
@@ -70,6 +76,8 @@ def generate_pairs(
             batch_size,
             sample_goal,
             proposal_attempts,
+            target_fraction,
+            vocabulary,
         ]
     )
     identity_file = directory / "generation.json"
@@ -97,13 +105,14 @@ def generate_pairs(
     before = Counter(r["label"] for r in rows)
     if not before:
         raise ValueError("Empty augmentation corpus")
-    target = max(before.values())
-    deficits = {k: target - before[k] for k in LABELS}
-    if not sample_goal and any(deficits[k] and not before[k] for k in LABELS):
+    target = math.ceil(max(before.values()) * target_fraction)
+    missing_seeds = [k for k in vocabulary if not before[k]]
+    deficits = {k: max(0, target - before[k]) if before[k] else 0 for k in vocabulary}
+    if not repository_scoped and not sample_goal and missing_seeds:
         raise ValueError(
             "Missing a class seed; pair-preserving generation cannot introduce an absent class"
         )
-    labels = [k for k in LABELS if deficits[k] and before[k]]
+    labels = [k for k in vocabulary if deficits[k] and before[k]]
     rng = random.Random(seed)
     for k in labels:
         rng.shuffle(by_label[k])
@@ -144,7 +153,7 @@ def generate_pairs(
             )
         },
     )
-    taxonomy = load_taxonomy()
+    taxonomy = active_taxonomy()
     protocol = dict(
         target_definitions={k: taxonomy.label_definitions[k] for k in labels},
         model_revisions={
@@ -304,12 +313,16 @@ def generate_pairs(
         _MODEL_CACHE.clear()
     after = before + counts
     summary = dict(
-        counts_before={k: before[k] for k in LABELS},
-        counts_after={k: after[k] for k in LABELS},
+        counts_before={k: before[k] for k in vocabulary},
+        counts_after={k: after[k] for k in vocabulary},
         target_per_class=target,
+        classes_without_seed=missing_seeds,
+        synthetic_by_label={k: counts[k] for k in vocabulary},
         accepted=len(accepted),
         attempts=sum(attempts.values()),
-        missing={k: deficits[k] - counts[k] for k in LABELS if deficits[k] > counts[k]},
+        missing={
+            k: deficits[k] - counts[k] for k in vocabulary if deficits[k] > counts[k]
+        },
         sample_goal=sample_goal,
         proposal_attempts=proposal_attempts,
         well_formed_generated=len(proposals),
@@ -317,16 +330,42 @@ def generate_pairs(
     write_json(directory / "balance.json", summary)
     write_jsonl(directory / "qualified.jsonl", accepted)
     write_jsonl(directory / "proposals.jsonl", proposals)
-    if not proposal_attempts and len(accepted) < goal:
+    if not repository_scoped and not proposal_attempts and len(accepted) < goal:
         raise RuntimeError(f"Augmentation shortfall: {summary}")
     if human_sample:
+        population = accepted if repository_scoped else proposals
         review_queue(
             directory / "human_review",
             identity,
             "augmentation",
-            proposals,
+            population,
             seeds=index,
-            sample_size=human_sample,
+            sample_size=(
+                min(human_sample, len(population))
+                if repository_scoped
+                else human_sample
+            ),
             seed=seed,
         )
     return accepted
+
+
+def generate_repository_pairs(rows, manifest_path, directory, config, **settings):
+    """Run the same generation protocol in each repository's vocabulary."""
+    from urllib.parse import quote
+    from haireder.taxonomy import repository_taxonomy, use_taxonomy
+
+    vocabularies = json.loads(Path(manifest_path).read_text())[
+        "repository_label_definitions"
+    ]
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["repo"]].append(row)
+    augmented = []
+    results = {}
+    for repo, local in sorted(groups.items()):
+        dest = Path(directory) / quote(repo, safe="")
+        with use_taxonomy(repository_taxonomy(vocabularies[repo])):
+            augmented.extend(generate_pairs(local, dest, config, **settings))
+        results[repo] = json.loads((dest / "balance.json").read_text())
+    return augmented, results

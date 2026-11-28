@@ -20,7 +20,7 @@ from .windowing import (
     parse_jira_datetime,
     requirement_text,
 )
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import NO_LINK, repository_taxonomy, resolve_final_label_mapping
 from haireder.utils.io import write_json, write_jsonl
 
 
@@ -30,6 +30,25 @@ def file_hash(path):
         for chunk in iter(lambda: handle.read(2**20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def canonical_recorded_edge(source, target, label, direction, *, symmetric=False):
+    """Orient Jira inward/outward mirrors according to the link type."""
+    if direction == "inward":
+        source, target = target, source
+    elif direction != "outward":
+        raise ValueError(f"Unknown Jira link direction: {direction}")
+    if symmetric:
+        source, target = sorted((source, target))
+    return source, target, label
+
+
+def final_labels_for_manifest(manifest):
+    definitions = manifest["repository_label_definitions"]
+    return resolve_final_label_mapping(
+        (label for vocabulary in definitions.values() for label in vocabulary),
+        manifest.get("fine_to_broad"),
+    )
 
 
 def build_formal(
@@ -55,27 +74,25 @@ def build_formal(
         except ValueError:
             return str(path)
 
-    source = root / config["raw_sources"]["processed_pairs_json"]
     history = root / config["raw_sources"]["creation_history"]
     if not history.exists():
         raise FileNotFoundError(f"Build creation-time issue histories first: {history}")
     if backend == "random":
         canonical = json.loads((canonical_dir / "formal_manifest.json").read_text())
-        if (
-            canonical["artifacts"].get(shared_test.name) != file_hash(shared_test)
-            or any(
-                canonical["inputs"].get(portable(path)) != file_hash(path)
-                for path in (source, history, config_path, taxonomy_path)
-            )
+        if canonical["artifacts"].get(shared_test.name) != file_hash(
+            shared_test
+        ) or any(
+            canonical["inputs"].get(portable(path)) != file_hash(path)
+            for path in (history, config_path, taxonomy_path)
         ):
             raise ValueError("Unverified shared test cohort")
-    with source.open() as handle:
-        payload = json.load(handle)
-    requirements = {
-        (r["source"], r["issue_key"]): r for r in payload.pop("requirements")
-    }
     eligible = defaultdict(list)
-    recorded = defaultdict(set)
+    graph = defaultdict(dict)
+    known = defaultdict(set)
+    definitions = defaultdict(lambda: defaultdict(set))
+    link_definitions = defaultdict(list)
+    created_by_repository = defaultdict(dict)
+    raw_counts = defaultdict(Counter)
     seen = {}
     duplicates = 0
     with history.open() as handle:
@@ -84,46 +101,63 @@ def build_formal(
             repo, key = snap["source"], snap["issue_key"]
             if repo not in repos:
                 continue
-            recorded[repo].update((key, target) for target in snap["recorded_targets"])
+            if "recorded_links" not in snap:
+                raise ValueError(
+                    "Rebuild the creation snapshot with recorded link types and directions"
+                )
             ident = (repo, key)
-            fingerprint = sha256(
-                json.dumps(
-                    [snap["created"], snap["creation_text"]], sort_keys=True
-                ).encode()
-            ).digest()
+            digest = sha256(json.dumps(snap, sort_keys=True).encode()).digest()
             if ident in seen:
-                if seen[ident] != fingerprint:
+                if seen[ident] != digest:
                     raise ValueError(f"Conflicting raw issue versions {ident}")
                 duplicates += 1
                 continue
-            seen[ident] = fingerprint
-            if ident in requirements and snap["creation_text"]:
-                row = requirements[ident]
-                if parse_jira_datetime(row["created"]) != parse_jira_datetime(
-                    snap["created"]
-                ):
-                    raise ValueError(f"Creation date mismatch for {ident}")
+            seen[ident] = digest
+            created_by_repository[repo][key] = parse_jira_datetime(snap["created"])
+            raw_counts[repo]["snapshot_issues"] += 1
+            raw_counts[repo][f"issue_type:{snap.get('issue_type') or 'unknown'}"] += 1
+            for link in snap["recorded_links"]:
+                target, label = link["target"], link["label"]
+                known[repo].add((key, target))
+                if label is None:
+                    raw_counts[repo][
+                        "untyped_link_records_excluded_from_negatives"
+                    ] += 1
+                    continue
+                left, right, _ = canonical_recorded_edge(
+                    key,
+                    target,
+                    label,
+                    link["direction"],
+                    symmetric=link.get("symmetric", False) or label == "Relate",
+                )
+                link_definitions[repo].append((key, target, label, link["definition"]))
+                raw_counts[repo]["link_records"] += 1
+                edge_key = (left, right, label)
+                if edge_key in graph[repo]:
+                    raw_counts[repo]["duplicate_or_mirrored_links"] += 1
+                else:
+                    graph[repo][edge_key] = dict(
+                        source_issue_key=left,
+                        target_issue_key=right,
+                        source_source=repo,
+                        target_source=repo,
+                        dependency_type=label,
+                        raw_link_type=link["raw_type"],
+                    )
+            if snap["creation_text"]:
                 eligible[repo].append(
                     dict(
                         source=repo,
                         issue_key=key,
-                        project_key=row["project_key"],
+                        project_key=snap.get("project"),
                         created=snap["created"],
                         creation_text=snap["creation_text"],
                     )
                 )
-    del requirements, seen
-    verified_edges = defaultdict(list)
-    known = {repo: set(recorded[repo]) for repo in repos}
-    for edge in payload.pop("dependency_pairs"):
-        repo = edge["source_source"]
-        if repo not in known or repo != edge["target_source"]:
-            continue
-        pair = (edge["source_issue_key"], edge["target_issue_key"])
-        known[repo].add(pair)
-        if pair in recorded[repo] or pair[::-1] in recorded[repo]:
-            verified_edges[repo].append(edge)
-    del payload, recorded
+            else:
+                raw_counts[repo]["excluded_incomplete_creation_text"] += 1
+    del seen
     _, calendar = build_fixed_sprints(
         [], cfg["start_date"], cfg["end_date"], cfg["sprint_days"], cfg
     )
@@ -133,14 +167,61 @@ def build_formal(
     )
     if sorted(declared) != sorted(w.window for w in calendar):
         raise ValueError("Every calendar window must have exactly one split")
+    # Freeze the vocabulary before validation. A documented Jira catalogue can supply it.
+    # Later-only types stay excluded from negatives and are itemized in the cohort manifest.
+    supplied_vocabularies = config.get("repository_label_definitions", {})
+    if not supplied_vocabularies.keys() <= set(repos):
+        raise ValueError("Unknown repository in configured label vocabularies")
+    validation_start = parse_jira_datetime(
+        next(w.start_at for w in calendar if w.role == "validation")
+    )
+    repository_definitions = {}
+    for repo in repos:
+        if repo in supplied_vocabularies:
+            vocabulary = supplied_vocabularies[repo]
+        else:
+            timestamps = created_by_repository[repo]
+            for source, target, label, definition in link_definitions[repo]:
+                if all(
+                    timestamps.get(key) is not None
+                    and timestamps[key] < validation_start
+                    for key in (source, target)
+                ):
+                    definitions[repo][label].add(definition)
+            vocabulary = {
+                label: min(choices) for label, choices in definitions[repo].items()
+            }
+        repository_definitions[repo] = repository_taxonomy(vocabulary).label_definitions
+    final_labels = resolve_final_label_mapping(
+        (
+            label
+            for vocabulary in repository_definitions.values()
+            for label in vocabulary
+        ),
+        config.get("fine_to_broad"),
+        taxonomy=taxonomy,
+    )
     positives = {}
     metadata = {}
     for repo in repos:
         rows, metadata[repo] = build_positive_pairs(
-            dict(requirements=eligible[repo], dependency_pairs=verified_edges[repo]),
+            dict(
+                requirements=eligible[repo], dependency_pairs=list(graph[repo].values())
+            ),
             repo,
-            taxonomy,
+            repository_taxonomy(repository_definitions[repo]),
         )
+        vocabulary = repository_definitions[repo]
+        endpoints = {r["issue_key"] for r in eligible[repo]}
+        unknown = Counter(
+            edge["dependency_type"]
+            for edge in graph[repo].values()
+            if edge["dependency_type"] not in vocabulary
+            and {edge["source_issue_key"], edge["target_issue_key"]} <= endpoints
+        )
+        metadata[repo]["unseen_link_types_outside_closed_set"] = dict(unknown)
+        rows = [dict(row, source="public_jira_creation_snapshot") for row in rows]
+        metadata[repo]["source_counts"] = dict(raw_counts[repo])
         positives[repo], _ = build_fixed_sprints(
             rows, cfg["start_date"], cfg["end_date"], cfg["sprint_days"], cfg
         )
@@ -211,6 +292,7 @@ def build_formal(
                     f"{repo} {w.window}: only {len(negatives)} unlinked negatives for {len(pos)} positives"
                 )
             for negative in negatives:
+                negative["label"] = NO_LINK
                 if any(negative[side]["id"] not in anchors for side in ("issue_i","issue_j")):
                     negative["negative_mining"]["candidate_source"] = "current_and_prior_repository_requirements"
             result.extend(pos + negatives)
@@ -227,7 +309,19 @@ def build_formal(
         identical_raw_duplicates=duplicates,
         data_version=config["data_version"],
         dataset_config=portable(config_path),
-        processed_pairs_json=portable(source),
+        repository_label_definitions=repository_definitions,
+        creation_snapshot=portable(history),
+        fine_to_broad=final_labels,
+        label_availability="retrospective_archive_without_link_creation_timestamps",
+        vocabulary_policy={
+            repo: (
+                "configured_jira_catalogue"
+                if repo in supplied_vocabularies
+                else "pre_validation_endpoint_edges"
+            )
+            for repo in repos
+        },
+        candidate_protocol="one semantic hard negative per positive, current-window anchor with prior-window backfill",
         negative_mining_backend=backend,
         sbert_model=model,
         repositories=repos,
@@ -248,7 +342,6 @@ def build_formal(
         inputs={
             portable(p): file_hash(p)
             for p in (
-                source,
                 history,
                 config_path,
                 taxonomy_path,
@@ -275,7 +368,10 @@ def build_formal(
             write_jsonl(tmp / f"formal_{split}.jsonl", rows)
             manifest["split_counts"][split] = len(rows)
             counts = Counter(r["label"] for r in rows)
-            manifest["class_counts"][split] = {label: counts[label] for label in LABELS}
+            manifest["class_counts"][split] = {
+                label: counts[label]
+                for label in sorted(set().union(*repository_definitions.values()))
+            }
         for path in sorted(tmp.glob("*.jsonl")):
             manifest["artifacts"][path.name] = file_hash(path)
             path.replace(output / path.name)

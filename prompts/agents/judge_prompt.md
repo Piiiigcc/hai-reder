@@ -7,18 +7,13 @@ When the debate ends in agreement or an explicit concession, formalise the agree
 
 Allowed labels:
 
-- `None`
-- `General Relation`
-- `Duplication`
-- `Composition`
-- `Temporal/Causal`
-- `Workflow`
+{{label_definitions}}
 
 Return only valid JSON with this schema:
 
 ```json
 {
-  "final_label": "Temporal/Causal",
+  "final_label": "{{example_label}}",
   "quote_a": "Exact short excerpt from Requirement A",
   "quote_b": "Exact short excerpt from Requirement B",
   "justification": "A concise final justification based on the requirements and debate transcript.",

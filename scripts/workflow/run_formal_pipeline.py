@@ -2,26 +2,34 @@
 """Run or resume a content-verified paper experiment. Human review queues pause individual cases."""
 
 import argparse
+import csv
+import io
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
+from urllib.parse import quote
 import sys
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 from haireder.data.formal import build_formal, file_hash
-from haireder.experiments.review import PendingReviews, fingerprint
+from haireder.experiments.baselines import PAPER_BASELINES
+from haireder.experiments.review import (
+    PendingReviews,
+    augmentation_quality,
+    fingerprint,
+)
 from haireder.experiments.stages import RunBusy, run_lock
 from haireder.experiments.runner import execute, plans
 from haireder.taxonomy import load_taxonomy
 from haireder.utils.config import load_yaml, resolve_path
-from haireder.utils.io import write_json
+from haireder.utils.io import write_json, write_text
 
 
-BASELINES = ("tfidf", "bert", "zero_shot")
+BASELINES = PAPER_BASELINES
 
 
 def parse_args():
@@ -35,7 +43,18 @@ def parse_args():
     p.add_argument("--run-dir", default="outputs/formal_experiments")
     p.add_argument(
         "--suite",
-        choices=["full", "single", "static", "no_augmentation", "ablations", "grid"],
+        choices=[
+            "full",
+            "single",
+            "static",
+            "no_augmentation",
+            "ablations",
+            "online_learning",
+            "online_static",
+            "rag_only",
+            "lora_only",
+            "grid",
+        ],
         default="full",
     )
     p.add_argument("--low", type=float)
@@ -70,6 +89,11 @@ def parse_args():
         help="Per-configuration wall time in seconds (0 means unlimited)",
     )
     p.add_argument("--without-baselines", action="store_true")
+    p.add_argument(
+        "--feedback-mode",
+        choices=["simulated", "human"],
+        help="Historical gold simulation (default) or signed CSV review",
+    )
     p.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     p.add_argument("--aggregate-only", action="store_true")
     return p.parse_args()
@@ -127,6 +151,8 @@ def verify_result_stage(directory, identity, name, stage, required):
 
 def aggregate(root, plan, *, require_baselines=False):
     rows = []
+    evidence = {}
+    protocols = set()
     for case in plan:
         directory = root / case["name"]
         status_file = directory / "status.json"
@@ -173,15 +199,22 @@ def aggregate(root, plan, *, require_baselines=False):
                 aurc=result["held_out"]["aurc"],
                 review_count=result["workload"]["total_review_count"],
                 cohort=result["cohort"],
-                elapsed_compute_seconds=sum(
-                    v["elapsed_seconds"]
-                    for k, v in verify["stages"].items()
-                    if k not in {"tfidf", "bert", "zero_shot"}
+                elapsed_compute_seconds=result.get(
+                    "elapsed_compute_seconds",
+                    sum(
+                        v["elapsed_seconds"]
+                        for k, v in verify["stages"].items()
+                        if k not in BASELINES
+                    ),
                 ),
-                refresh_rounds=sum(k.endswith("_refresh") for k in verify["stages"]),
+                refresh_rounds=result.get(
+                    "refresh_rounds",
+                    sum(k.endswith("_refresh") for k in verify["stages"]),
+                ),
             )
-            if require_baselines and case["variant"] == "full":
+            if case["variant"] == "full":
                 missing = []
+                baseline_metrics = {}
                 for baseline in BASELINES:
                     if baseline not in stages:
                         missing.append(baseline)
@@ -200,8 +233,43 @@ def aggregate(root, plan, *, require_baselines=False):
                             )
                         },
                     )
-                if missing:
+                    baseline_metrics[baseline] = json.loads(
+                        (
+                            directory / "baselines" / baseline / "metrics.json"
+                        ).read_text()
+                    )
+                if require_baselines and missing:
                     row.update(status="awaiting_baselines", missing_baselines=missing)
+                result["baselines"] = baseline_metrics
+                result["augmentation_quality"] = {
+                    repo: augmentation_quality(
+                        directory
+                        / "repositories"
+                        / quote(repo, safe="")
+                        / "initial/augmentation"
+                    )
+                    for repo in (
+                        result.get("repository_summaries", {})
+                        if len(plan) != 64
+                        else {}
+                    )
+                }
+            if len(plan) != 64:
+                evidence[case["variant"]] = result
+                protocols.add(
+                    fingerprint(
+                        {
+                            k: configured.get(k)
+                            for k in (
+                                "config",
+                                "model",
+                                "device",
+                                "repositories",
+                                "fine_to_broad",
+                            )
+                        }
+                    )
+                )
         rows.append(row)
     measured = [r for r in rows if r["status"] == "complete"]
     if len({r["cohort"] for r in measured}) > 1:
@@ -248,17 +316,127 @@ def aggregate(root, plan, *, require_baselines=False):
                                     effects=effects,
                                 )
                             )
+    split_fingerprints = [
+        fingerprint(r["split_fingerprints"])
+        for r in evidence.values()
+        if "split_fingerprints" in r
+    ]
+    if len(protocols) > 1:
+        raise ValueError("Suite results use different experiment or feedback protocols")
+    if len(set(split_fingerprints)) > 1:
+        raise ValueError("Suite results use different pre-test cohorts")
+    report = {}
+    if "full" in evidence:
+        full = evidence["full"]
+        report["rq1_held_out"] = dict(hailink=full["held_out"], **full["baselines"])
+        if "held_out_final_categories" in full:
+            report["rq1_final_categories"] = dict(
+                hailink=full["held_out_final_categories"],
+                **{
+                    method: result["final_categories"]
+                    for method, result in full["baselines"].items()
+                    if "final_categories" in result
+                },
+            )
+        report["rq2_ablations"] = {
+            v: evidence[v]["held_out"]
+            for v in ("full", "no_augmentation", "single", "static")
+            if v in evidence
+        }
+        report["rq3_augmentation"] = full["augmentation_quality"]
+        control = evidence.get("no_augmentation")
+        if control:
+            if full["cohort"] != control["cohort"]:
+                raise ValueError(
+                    "Augmentation contrast requires the same held-out candidates"
+                )
+            for repo, metrics in full["held_out"].get("by_repository", {}).items():
+                baseline = control["held_out"]["by_repository"][repo]["per_class"]
+                report["rq3_augmentation"][repo]["per_type_f1_delta"] = {
+                    label: (
+                        stats["f1"] - baseline[label]["f1"]
+                        if stats["f1"] is not None and baseline[label]["f1"] is not None
+                        else None
+                    )
+                    for label, stats in metrics["per_class"].items()
+                }
+        report["rq4_phases"] = full.get("phases", {})
+        report["rq4_online_average"] = dict(
+            full.get("online_overall", {}), workload=full["workload"]
+        )
+        report["rq4_holdout_calibration"] = {
+            key: full["held_out"].get(key) for key in ("ece", "aurc")
+        }
+        online_cases = [
+            v
+            for v in ("online_static", "rag_only", "lora_only", "full")
+            if v in evidence
+        ]
+        if len(online_cases) > 1:
+            first = {
+                repo: result["initial_weights_fingerprint"]
+                for repo, result in full["repository_summaries"].items()
+            }
+            for variant in online_cases:
+                other = {
+                    repo: result["initial_weights_fingerprint"]
+                    for repo, result in evidence[variant][
+                        "repository_summaries"
+                    ].items()
+                }
+                if first != other:
+                    raise ValueError(
+                        f"RQ5 variants use different initial adapters: {variant}"
+                    )
+            report["rq5_by_sprint"] = {
+                v: evidence[v].get("online", {})
+                for v in ("online_static", "rag_only", "lora_only", "full")
+                if v in evidence
+            }
     return dict(
         configurations=rows,
         completed=len(measured),
         total=len(rows),
         interactions=interactions,
+        paper_results=report,
     )
+
+
+def write_suite_summary(root, suite, cases, *, require_baselines):
+    summary = aggregate(root, cases, require_baselines=require_baselines)
+    write_json(root / f"{suite}_summary.json", summary)
+    series = summary["paper_results"].get("rq5_by_sprint")
+    if series:
+        out = io.StringIO()
+        columns = [
+            "variant",
+            "window",
+            "macro_f1",
+            "macro_precision",
+            "macro_recall",
+            "accuracy",
+            "ece",
+            "aurc",
+        ]
+        writer = csv.DictWriter(out, fieldnames=columns)
+        writer.writeheader()
+        for variant, windows in series.items():
+            for window, metrics in windows.items():
+                writer.writerow(
+                    dict(
+                        variant=variant,
+                        window=window,
+                        **{k: metrics.get(k) for k in columns[2:]},
+                    )
+                )
+        write_text(root / "online_learning_by_sprint.csv", out.getvalue())
 
 
 def main():
     args = parse_args()
     cfg = load_yaml(args.experiment_config)
+    if args.feedback_mode is not None:
+        cfg["online_learning"]["feedback_mode"] = args.feedback_mode
     data_path = resolve_path(args.dataset_config or cfg["dataset_config"])
     model = load_yaml(args.model_config or cfg["model_config"])
     all_plans = plans(
@@ -281,11 +459,10 @@ def main():
     if args.force and args.worker is None:
         root = root / datetime.now(timezone.utc).strftime("run_%Y%m%dT%H%M%S%fZ")
     root.mkdir(parents=True, exist_ok=True)
-    with_baselines = not args.without_baselines and args.suite != "grid"
+    with_baselines = not args.without_baselines and args.suite in {"full", "ablations"}
     if args.aggregate_only:
-        write_json(
-            root / (args.suite + "_summary.json"),
-            aggregate(root, all_plans, require_baselines=with_baselines),
+        write_suite_summary(
+            root, args.suite, all_plans, require_baselines=with_baselines
         )
         return 0
     if args.worker is None:
@@ -311,9 +488,8 @@ def main():
                 flush=True,
             )
             codes.append(code)
-        write_json(
-            root / (args.suite + "_summary.json"),
-            aggregate(root, all_plans, require_baselines=with_baselines),
+        write_suite_summary(
+            root, args.suite, all_plans, require_baselines=with_baselines
         )
         return max(codes, default=0)
     case = all_plans[args.worker]
@@ -326,10 +502,7 @@ def main():
             raise RuntimeError(
                 "Formal NF4 QLoRA requires CUDA. Run on a CUDA host or use a separately identified local control configuration."
             )
-        canonical_dir = resolve_path(args.dataset_dir)
-        splits = canonical_dir
-        if case["negatives"] == "random":
-            splits = splits / "formal_random"
+        splits = resolve_path(args.dataset_dir)
         mpath = splits / "formal_manifest.json"
         if not mpath.exists():
             data = load_yaml(data_path)
@@ -357,18 +530,11 @@ def main():
                 data_path,
                 taxonomy,
                 case["negatives"],
-                shared_test_dir=canonical_dir,
             )
         m = json.loads(mpath.read_text())
         if file_hash(data_path) not in m["inputs"].values():
             raise ValueError(
                 "Requested dataset configuration differs from the published cohort"
-            )
-        if case["negatives"] == "random" and m["artifacts"][
-            "formal_test.jsonl"
-        ] != file_hash(canonical_dir / "formal_test.jsonl"):
-            raise ValueError(
-                "Random ablation must share the selected canonical test cohort"
             )
         execute(
             case,

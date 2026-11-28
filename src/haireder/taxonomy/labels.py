@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -61,3 +64,79 @@ def load_taxonomy(path: str | Path = "data/external/taxonomy_mapping/haireder_de
         label_definitions=dict(payload.get("label_definitions", {})),
         normalized_dependency_type_to_label=mapping,
     )
+
+
+NO_LINK = "No-Link"
+_REPOSITORY_TAXONOMY: ContextVar[Taxonomy | None] = ContextVar(
+    "repository_taxonomy", default=None
+)
+
+
+def repository_taxonomy(definitions: dict[str, str]) -> Taxonomy:
+    """Create a fixed repository vocabulary from the released Jira link schema."""
+    labels = [
+        NO_LINK,
+        *sorted(set(definitions) - {NO_LINK}, key=lambda name: (name.casefold(), name)),
+    ]
+    return Taxonomy(
+        labels,
+        dict(
+            definitions,
+            **{
+                NO_LINK: "No issue link is recorded in either direction in the dataset."
+            },
+        ),
+        {name: name for name in labels[1:]},
+    )
+
+
+def resolve_final_label_mapping(
+    fine_labels: Iterable[str],
+    overrides: Mapping[str, str | None] | None = None,
+    *,
+    taxonomy: Taxonomy | None = None,
+) -> dict[str, str]:
+    """Resolve the prediction-to-category crosswalk for a closed fine-label vocabulary."""
+    broad = taxonomy or load_taxonomy()
+    mapping = {label: label for label in LABELS}
+    mapping.update(broad.normalized_dependency_type_to_label)
+    mapping[NO_LINK] = LABEL_NONE
+    # Older formal manifests used null for types without an explicit broad class.
+    if overrides is not None:
+        mapping.update(
+            {fine: final for fine, final in overrides.items() if final is not None}
+        )
+    invalid = {
+        fine: final
+        for fine, final in mapping.items()
+        if final not in LABELS
+        or (final == LABEL_NONE) != (fine in {LABEL_NONE, NO_LINK})
+    }
+    if invalid:
+        raise ValueError(f"Invalid final category mapping: {invalid}")
+    labels = sorted(set(fine_labels))
+    missing = [label for label in labels if label not in mapping]
+    if missing:
+        raise ValueError(
+            f"Missing final categories for {missing}. Set fine_to_broad in the dataset configuration and rebuild the cohort."
+        )
+    return {label: mapping[label] for label in labels}
+
+
+@contextmanager
+def use_taxonomy(taxonomy: Taxonomy):
+    """Scope a repository run, including its prompts and metrics, to its vocabulary."""
+    token = _REPOSITORY_TAXONOMY.set(taxonomy)
+    try:
+        yield
+    finally:
+        _REPOSITORY_TAXONOMY.reset(token)
+
+
+def active_taxonomy() -> Taxonomy:
+    return _REPOSITORY_TAXONOMY.get() or load_taxonomy()
+
+
+def active_labels() -> list[str]:
+    taxonomy = _REPOSITORY_TAXONOMY.get()
+    return taxonomy.labels if taxonomy is not None else LABELS

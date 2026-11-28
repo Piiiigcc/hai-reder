@@ -90,7 +90,9 @@ class LLMPairAugmenter:
         same_class = [
             r
             for r in reference_pool
-            if r.get("label") == target_label and r.get("pair_id") != seed_row.get("pair_id")
+            if r.get("label") == target_label
+            and r.get("pair_id") != seed_row.get("pair_id")
+            and r.get("repo") == seed_row.get("repo")
         ]
         if same_class:
             refs = random.Random(f"{seed_row['pair_id']}:{variant_index}").sample(same_class, min(self.reference_pairs_per_prompt, len(same_class)))
@@ -137,9 +139,33 @@ class LLMPairAugmenter:
     ) -> dict[str, Any]:
         """Build schema-compatible augmented row (same format as build_rule_based_augmented_pair)."""
         augmented = deepcopy(seed_row)
-        for field in ("transcript","review_detail","accepted_label","gold_label","review_source","analyst_status",
-                      "human_reviewed","analyst_simulation","confidence","confidence_region","decision_path",
-                      "predicted_label","rationale","s1","s2","s3","s3_neighbors","calibration_mode"):
+        for field in (
+            "transcript",
+            "review_detail",
+            "accepted_label",
+            "gold_label",
+            "review_source",
+            "analyst_status",
+            "human_reviewed",
+            "analyst_simulation",
+            "confidence",
+            "confidence_region",
+            "decision_path",
+            "predicted_label",
+            "final_label",
+            "final_gold_label",
+            "final_accepted_label",
+            "rationale",
+            "s1",
+            "s2",
+            "s3",
+            "s3_neighbors",
+            "calibration_mode",
+            "validated",
+            "label_source",
+            "promoted_to_high",
+            "analyst_method",
+        ):
             augmented.pop(field,None)
         seed_pair_id = str(seed_row["pair_id"])
         issue_i_id = str((seed_row.get("issue_i") or {}).get("id", "i"))

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import active_labels
 from .prompts import render_role_template
 
 
@@ -22,7 +22,7 @@ def render_proposer_prompt(
 
 def build_proposer_target_payload(row: dict[str, Any], rationale: str | None = None) -> dict[str, str]:
     label = str(row["label"])
-    if label not in LABELS:
+    if label not in active_labels():
         raise ValueError(f"Unknown label: {label}")
     verbal_confidence = "medium" if label == "None" else "high"
     if rationale is None:
@@ -45,7 +45,6 @@ def _first_json_object(text: str) -> str:
         return text[start:].strip()
 
 
-
 def parse_proposer_output(raw_output: str, confidence_map: dict[str, float]) -> dict[str, Any]:
     parsed_output = None
     predicted_label = None
@@ -57,7 +56,7 @@ def parse_proposer_output(raw_output: str, confidence_map: dict[str, float]) -> 
         if not isinstance(parsed_output, dict):
             raise ValueError("parsed output is not a JSON object")
         predicted_label = str(parsed_output.get("label") or "")
-        if predicted_label not in LABELS:
+        if predicted_label not in active_labels():
             raise ValueError(f"invalid predicted label: {predicted_label}")
         verbal_confidence = str(parsed_output.get("verbal_confidence") or "")
         if verbal_confidence not in VALID_CONFIDENCE_LEVELS or verbal_confidence not in confidence_map:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import active_labels
 from .prompts import render_role_template
 
 
@@ -19,7 +19,6 @@ def _first_json_object(text: str) -> str:
         return text[start:start + end]
     except ValueError:
         return text[start:].strip()
-
 
 
 def render_judge_prompt(
@@ -69,7 +68,7 @@ def build_judge_target_payload(
     justification: str | None = None,
 ) -> dict[str, str]:
     gold_label = str(row["label"])
-    if gold_label not in LABELS:
+    if gold_label not in active_labels():
         raise ValueError(f"Unknown label: {gold_label}")
     verbal_confidence = "high" if termination_reason == "agreement" else "medium"
     if justification is None:
@@ -86,9 +85,9 @@ def build_fallback_judge_decision(transcript: dict[str, Any]) -> dict[str, Any]:
     critic_output = last_round["critic"]["parsed_output"]
     proposer_output = last_round["proposer"]["parsed_output"]
     final_label = critic_output.get("label") or proposer_output.get("label")
-    if final_label not in LABELS:
+    if final_label not in active_labels():
         final_label = proposer_output.get("label")
-    if final_label not in LABELS:
+    if final_label not in active_labels():
         raise ValueError("Could not recover final label from debate transcript")
     return {
         "final_label": final_label,
@@ -109,7 +108,7 @@ def parse_judge_output(raw_output: str, confidence_map: dict[str, float]) -> dic
         if not isinstance(parsed_output, dict):
             raise ValueError("parsed output is not a JSON object")
         predicted_label = str(parsed_output.get("final_label") or "")
-        if predicted_label not in LABELS:
+        if predicted_label not in active_labels():
             raise ValueError(f"invalid final label: {predicted_label}")
         verbal_confidence = str(parsed_output.get("verbal_confidence") or "")
         if verbal_confidence not in VALID_CONFIDENCE_LEVELS or verbal_confidence not in confidence_map:

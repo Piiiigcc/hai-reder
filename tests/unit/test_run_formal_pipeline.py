@@ -58,6 +58,7 @@ def fill(path, values, *, reviewer="test_fixture"):
                 reviewed_at="2026-11-22T12:00:00Z",
                 rationale="Controlled review fixture",
                 preserves_relation="yes" if r["kind"] == "augmentation" else "",
+                plausible_pair="yes" if r["kind"] == "augmentation" else "",
             )
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
@@ -114,7 +115,10 @@ def test_three_ablations_change_executable_settings():
     assert full["dynamic"] and full["augmentation"] and not full["single"]
     assert single["single"] and single["dynamic"] and single["augmentation"]
     assert not static["dynamic"] and static["augmentation"] and not static["single"]
-    assert random["negatives"] == "random" and not random["augmentation"]
+    assert (
+        random["negatives"] == full["negatives"] == "sbert"
+        and not random["augmentation"]
+    )
     assert len({p["name"] for p in (full, single, static, random)}) == 4
 
 
@@ -374,7 +378,12 @@ def test_grid_aggregation_only_compares_verified_four_cell_contrasts(tmp_path):
         r for r in requiring_baselines["configurations"] if r["name"] == case["name"]
     )
     assert incomplete["status"] == "awaiting_baselines"
-    assert set(incomplete["missing_baselines"]) == {"tfidf", "bert", "zero_shot"}
+    assert set(incomplete["missing_baselines"]) == {
+        "tfidf",
+        "bert",
+        "tldbert",
+        "zero_shot",
+    }
     cli.record_failure(d, status="blocked", reason="failed retry")
     assert json.loads((d / "status.json").read_text())["status"] == "complete"
     preds.write_text("{}\n")
@@ -674,10 +683,10 @@ def test_joint_round_agreement_counts_both_roles():
         "judge": {"parsed_output": {"final_label": "None"}},
         "rounds": [r(0, "None", "Workflow"), r(1, "None", "None"), r(2, None, "None")],
     }
-    assert compute_inter_agent_agreement_signal(t)[0] == pytest.approx(1 / 3)
+    assert compute_inter_agent_agreement_signal(t)[0] == pytest.approx(2 / 3)
     assert compute_inter_agent_agreement_signal(t, round_weighted=True)[
         0
-    ] == pytest.approx(2 / 6)
+    ] == pytest.approx(4 / 6)
 
 
 def test_calibration_recomputes_raw_with_selected_w4_weights():
@@ -705,8 +714,9 @@ def test_calibration_recomputes_raw_with_selected_w4_weights():
     )
     with pytest.raises(ValueError, match="W4"):
         fit_bundle([dict(rows[0], window="W5")])
-    with pytest.raises(ValueError, match="Platt"):
-        fit_bundle([rows[0]])
+    degenerate = fit_bundle([rows[0]])
+    assert degenerate["degenerate"] and degenerate["slope"] == 0
+    assert calibrate(rows[0], degenerate, 0.4, 0.8)["confidence"] == pytest.approx(0.25)
     with pytest.raises(ValueError, match="confidence signals"):
         calibrate(dict(rows[0], s3=float("nan")), bundle, 0.4, 0.8)
 
@@ -828,7 +838,14 @@ def test_chronological_entrypoint_refreshes_from_parent_and_resumes_final(
         runner,
         "dataset_files",
         lambda path: (
-            {"artifacts": {"test": "fixture"}, "negative_mining_backend": "random"},
+            dict(
+                artifacts={"test": "fixture"},
+                negative_mining_backend="sbert",
+                repositories=["R"],
+                repository_label_definitions={
+                    "R": {"Workflow": "workflow", "Composition": "composition"}
+                },
+            ),
             splits,
         ),
     )
@@ -871,6 +888,8 @@ def test_chronological_entrypoint_refreshes_from_parent_and_resumes_final(
     monkeypatch.setattr(runner, "RoleSystem", Predictor)
     plan = plans("no_augmentation", 0.0001, 0.0002, 4)[0]
     cfg = load_yaml("configs/experiments/formal_full_pipeline.yaml")
+    cfg["training"]["selection_epochs"] = []
+    cfg["online_learning"]["high_audit_fraction"] = 1.0
     directory = tmp_path / "control"
     runner.execute(
         plan,
@@ -889,10 +908,23 @@ def test_chronological_entrypoint_refreshes_from_parent_and_resumes_final(
     summary = json.loads((directory / "summary.json").read_text())
     assert (
         summary["held_out"]["count"] == 8
-        and summary["workload"]["total_review_count"] == 0
+        and summary["workload"]["total_review_count"] == 24
     )
-    assert (directory / "W9/refresh_comparison.json").exists() and (
-        directory / "w29_before_refresh.jsonl"
+    repository_dir = directory / "repositories/R"
+    assert summary["held_out_final_categories"]["count"] == 8
+    exported = json.loads(
+        (directory / "test_predictions.jsonl").read_text().splitlines()[0]
+    )
+    assert (exported["predicted_label"], exported["final_label"]) == (
+        "Composition",
+        "Composition",
+    )
+    accepted = json.loads(
+        (repository_dir / "W5/accepted.jsonl").read_text().splitlines()[0]
+    )
+    assert accepted["final_accepted_label"] == accepted["accepted_label"]
+    assert (repository_dir / "W9/refresh_comparison.json").exists() and (
+        repository_dir / "w29_before_refresh.jsonl"
     ).exists()
     runner.execute(
         plan,
@@ -904,6 +936,65 @@ def test_chronological_entrypoint_refreshes_from_parent_and_resumes_final(
         from_stage="final_evaluation",
     )
     assert len(trained) == 7
+
+    from haireder.utils.io import write_jsonl
+
+    def augment(rows, destination, config, **kwargs):
+        write_jsonl(destination / "qualified.jsonl", [])
+        write_json(destination / "balance.json", {"accepted": 0})
+
+    monkeypatch.setattr(runner, "generate_pairs", augment)
+    online = plans("online_learning", 0.0001, 0.0002, 4)
+    root = tmp_path / "rq5"
+    for variant in online:
+        runner.execute(
+            variant,
+            root / variant["name"],
+            tmp_path,
+            cfg,
+            {"device_preference": ["cpu"]},
+            with_baselines=False,
+        )
+    spec = importlib.util.spec_from_file_location("paper_cli", SCRIPT)
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    report = cli.aggregate(root, online)
+    assert report["completed"] == 4
+    assert set(report["paper_results"]["rq5_by_sprint"]) == {
+        "online_static",
+        "rag_only",
+        "lora_only",
+        "full",
+    }
+    completed = {r["variant"]: r for r in report["configurations"]}
+    assert (
+        completed["online_static"]["refresh_rounds"]
+        == completed["rag_only"]["refresh_rounds"]
+        == 0
+    )
+    assert (
+        completed["lora_only"]["refresh_rounds"]
+        == completed["full"]["refresh_rounds"]
+        == 6
+    )
+    assert (
+        len(
+            [
+                path
+                for path, parents in trained
+                if path.is_relative_to(root) and parents is None
+            ]
+        )
+        == 1
+    )
+    target = (
+        root
+        / online[-1]["name"]
+        / "repositories/R/initial/augmentation/qualified.jsonl"
+    )
+    target.write_text('{"pair_id": "tampered"}\n')
+    with pytest.raises(ValueError, match="fingerprint"):
+        cli.aggregate(root, online)
 
 
 def test_creation_text_reverses_complete_history_and_excludes_incomplete():
@@ -1133,3 +1224,416 @@ def test_replay_contains_all_new_and_distinct_history():
     assert len({r["pair_id"] for r in rows}) == 10 and all(
         r["transcript"]["rounds"] for r in rows[7:]
     )
+
+
+def test_formal_rescoring_accepts_unlabelled_inference_inputs():
+    from haireder.experiments.runner import score
+
+    class Predictor:
+        def infer(self, row, index):
+            assert "label" not in row and "gold_label" not in row
+            return dict(row, predicted_label="Composition", confidence=0.6)
+
+    candidate = item("rescore", "medium")
+    assert (
+        score(Predictor(), [candidate], [], {"confidence": {"sbert": {}}}, None, {})[0][
+            "predicted_label"
+        ]
+        == "Composition"
+    )
+    with pytest.raises(ValueError, match="Invalid prediction"):
+        score(
+            Predictor(),
+            [dict(candidate, label="invalid")],
+            [],
+            {"confidence": {"sbert": {}}},
+            None,
+            {},
+        )
+
+
+def test_online_suite_is_factorial_with_common_feedback():
+    cases = plans("online_learning")
+    assert {(p["rag_updates"], p["lora_refresh"]) for p in cases} == {
+        (False, False),
+        (True, False),
+        (False, True),
+        (True, True),
+    }
+    assert all(p["triage"] and p["negatives"] == "sbert" for p in cases)
+
+
+def test_simulated_feedback_audits_only_selected_candidates(tmp_path):
+    candidates = [item("low", "low"), item("med", "medium"), item("high", "high")]
+    seen = []
+
+    def reinfer(rows, context):
+        assert all("gold_label" not in r for r in rows)
+        seen.extend(r["pair_id"] for r in context)
+        return rows
+
+    accepted, _ = process_sprint(
+        candidates,
+        [],
+        {"Composition": 3, "Workflow": 3},
+        dict(
+            pool_capacity=60,
+            recency_partition_ratio=0.6,
+            difficulty_partition_ratio=0.4,
+            high_audit_fraction=1.0,
+        ),
+        tmp_path,
+        "test",
+        reinfer,
+        simulated_labels={r["pair_id"]: "Workflow" for r in candidates},
+    )
+    assert seen == ["low"]
+    assert all(r["accepted_label"] == "Workflow" for r in accepted)
+    assert all(r["analyst_simulation"] and not r["human_reviewed"] for r in accepted)
+    assert (
+        next(r for r in accepted if r["pair_id"] == "high")["decision_path"]
+        == "high_audit"
+    )
+
+
+def test_single_agent_weight_search_disallows_agreement_weight():
+    from haireder.confidence.weight_search import search_confidence_weights
+
+    rows = [
+        dict(s1=0.7, s2=0.0, s3=0.4, gold_label="Composition", predicted_label=label)
+        for label in ("Composition", "Workflow")
+    ]
+    weights = search_confidence_weights(rows, include_agreement=False)["best_weights"]
+    assert weights["inter_agent_agreement"] == 0
+    assert weights["self_evaluation"] + weights[
+        "retrieval_similarity"
+    ] == pytest.approx(1)
+
+
+def test_formal_repository_metrics_average_each_repository_equally():
+    from haireder.experiments.evaluation import aggregate_repository_evaluations
+
+    row = dict(item("a", "high"), gold_label="Composition")
+    a = evaluation([row] * 10)
+    b = evaluation([dict(row, gold_label="Workflow")])
+    result = aggregate_repository_evaluations({"A": a, "B": b})
+    assert result["accuracy"] == 0.5
+    assert "macro_precision" in result and "macro_recall" in result
+    assert result["count"] == 11
+
+
+def test_repository_taxonomy_keeps_fine_labels_and_scopes_parsing():
+    from haireder.agents.proposer import parse_proposer_output
+    from haireder.taxonomy import repository_taxonomy, use_taxonomy
+
+    taxonomy = repository_taxonomy(
+        {
+            "Block": "Prevents the other issue from progressing.",
+            "Cause": "Causes the other issue.",
+        }
+    )
+    assert taxonomy.map_normalized_type("Block") == "Block"
+    assert taxonomy.map_normalized_type("Cause") == "Cause"
+    raw = lambda label: json.dumps(
+        dict(label=label, rationale="source", verbal_confidence="high")
+    )
+    confidence = {"high": 0.7}
+    with use_taxonomy(taxonomy):
+        assert (
+            parse_proposer_output(raw("Block"), confidence)["predicted_label"]
+            == "Block"
+        )
+        assert parse_proposer_output(raw("Composition"), confidence)["error"]
+    assert (
+        parse_proposer_output(raw("Composition"), confidence)["predicted_label"]
+        == "Composition"
+    )
+
+
+def test_formal_link_orientation_deduplicates_jira_mirrors():
+    from haireder.data.formal import canonical_recorded_edge
+
+    outward = canonical_recorded_edge("A", "B", "Block", "outward")
+    inward = canonical_recorded_edge("B", "A", "Block", "inward")
+    assert outward == inward == ("A", "B", "Block")
+    assert canonical_recorded_edge("B", "A", "Relate", "outward", symmetric=True) == (
+        "A",
+        "B",
+        "Relate",
+    )
+
+
+def test_formal_snapshot_retains_distinct_link_types_and_hierarchy():
+    sys.path.insert(0, str(ROOT / "scripts/data"))
+    try:
+        from build_creation_text import recorded_links
+    finally:
+        sys.path.pop(0)
+    links = recorded_links(
+        {
+            "issuelinks": [
+                {
+                    "type": {
+                        "name": "Blocks",
+                        "outward": "blocks",
+                        "inward": "is blocked by",
+                    },
+                    "inwardIssue": {"key": "A-1"},
+                },
+                {
+                    "type": {
+                        "name": "Cause",
+                        "outward": "causes",
+                        "inward": "is caused by",
+                    },
+                    "outwardIssue": {"key": "A-3"},
+                },
+            ],
+            "parent": {"key": "A-4"},
+        }
+    )
+    assert [(r["target"], r["label"], r["direction"]) for r in links] == [
+        ("A-1", "Block", "inward"),
+        ("A-3", "Cause", "outward"),
+        ("A-4", "Subtask", "inward"),
+    ]
+
+
+def test_full_supervision_includes_validation_without_accepted_decisions():
+    from haireder.experiments.baselines import full_supervision
+
+    splits = {
+        "train": [dict(item("a", window="W1"), split="train", label="Composition")],
+        "validation": [
+            dict(item("b", window="W4"), split="validation", label="Workflow")
+        ],
+        "online": [dict(item("c", window="W28"), label="Workflow")],
+        "test": [dict(item("d", window="W29"), split="test", label="Composition")],
+    }
+    assert [r["pair_id"] for r in full_supervision(splits)] == ["a", "b", "c"]
+
+
+def test_corpus_preserves_validated_provenance_without_promoting_pseudolabels():
+    from haireder.experiments.sprint import auto
+    from haireder.online_learning.refresh_corpus import eligible_refresh_rows
+
+    new = [auto(item("unaudited", "high")), dict(item("verified"), validated=True)]
+    assert [r["pair_id"] for r in eligible_refresh_rows(new)] == ["verified"]
+
+
+def test_initial_cache_reuses_verified_artifacts_and_rejects_tampering(tmp_path):
+    from haireder.experiments.stages import materialize_shared_stage
+
+    def build(output):
+        path = output / "adapter.safetensors"
+        path.write_text("seeded adapter")
+        return [path]
+
+    cache = tmp_path / "cache"
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    assert (
+        materialize_shared_stage(cache, first, build)[0].read_text() == "seeded adapter"
+    )
+
+    def stale(_):
+        pytest.fail("same recipe must reuse the identical initial adapter")
+
+    assert (
+        materialize_shared_stage(cache, second, stale)[0].read_text()
+        == "seeded adapter"
+    )
+    (cache / "artifacts" / "adapter.safetensors").write_text("modified")
+    with pytest.raises(ValueError, match="corrupt"):
+        materialize_shared_stage(cache, tmp_path / "third", stale)
+
+
+def test_snapshot_cohort_preserves_repository_specific_types_and_excludes_untyped_edges(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+    from haireder.data.formal import build_formal
+    from haireder.experiments.runner import dataset_files, repository_splits
+    from haireder.taxonomy import load_taxonomy
+    from haireder.utils.io import write_jsonl
+
+    config_path = ROOT / "configs/dataset/formal_6repos.yaml"
+    config = load_yaml(config_path)
+    config["target_repositories"] = ["Apache", "Qt"]
+    config["raw_sources"] = {
+        "creation_history": "snapshot.jsonl",
+        "public_jira_zip": "source.zip",
+    }
+    taxonomy_path = (
+        ROOT / "data/external/taxonomy_mapping/haireder_dependency_taxonomy.yaml"
+    )
+    (tmp_path / "source.zip").write_text("fixture")
+    start = datetime(2018, 1, 11, tzinfo=timezone.utc)
+    snapshots = []
+    for repo, label in (("Apache", "Block"), ("Qt", "Cause")):
+        for window in (1, 4, 5, 29):
+            for index in range(5):
+                key = f"{repo}-{window}-{index}"
+                edges = []
+                if index in (0, 1):
+                    edges.append(
+                        dict(
+                            target=f"{repo}-{window}-{1 - index}",
+                            label=label,
+                            raw_type=label,
+                            definition=label,
+                            symmetric=False,
+                            direction="outward" if index == 0 else "inward",
+                        )
+                    )
+                if index == 2:
+                    edges.append(
+                        dict(
+                            target=f"{repo}-{window}-3",
+                            label=None,
+                            raw_type="",
+                            definition="",
+                            symmetric=False,
+                            direction="outward",
+                        )
+                    )
+                if index == 3 and window == 29:
+                    edges.append(
+                        dict(
+                            target=f"{repo}-{window}-4",
+                            label="LaterOnly",
+                            raw_type="LaterOnly",
+                            definition="later",
+                            symmetric=False,
+                            direction="outward",
+                        )
+                    )
+                snapshots.append(
+                    dict(
+                        source=repo,
+                        issue_key=key,
+                        project=repo,
+                        issue_type="Bug",
+                        created=(
+                            start + timedelta(days=(window - 1) * 14 + 1)
+                        ).isoformat(),
+                        creation_text=dict(
+                            summary=f"Example {label} candidate {index}", description=""
+                        ),
+                        recorded_links=edges,
+                    )
+                )
+    write_jsonl(tmp_path / "snapshot.jsonl", snapshots)
+    output = tmp_path / "splits"
+    build_formal(
+        config,
+        load_taxonomy(taxonomy_path),
+        tmp_path,
+        output,
+        config_path,
+        taxonomy_path,
+        "tfidf",
+    )
+    monkeypatch.setattr(
+        "haireder.experiments.runner.resolve_path", lambda p: tmp_path / p
+    )
+    manifest, splits = dataset_files(output)
+    assert manifest["fine_to_broad"] == {
+        "Block": "Temporal/Causal",
+        "Cause": "Temporal/Causal",
+        "No-Link": "None",
+    }
+    for repo, vocabulary, local in repository_splits(manifest, splits):
+        assert all(r["repo"] == repo for rows in local.values() for r in rows)
+        assert vocabulary.labels == [
+            "No-Link",
+            "Block" if repo == "Apache" else "Cause",
+        ]
+        assert sum(r["is_positive"] for rows in local.values() for r in rows) == 4
+        assert manifest["repository_reports"][repo][
+            "unseen_link_types_outside_closed_set"
+        ] == {"LaterOnly": 1}
+        for rows in local.values():
+            for r in rows:
+                if not r["is_positive"]:
+                    suffixes = {
+                        r[s]["id"].split("-")[-1] for s in ("issue_i", "issue_j")
+                    }
+                    assert suffixes not in ({"0", "1"}, {"2", "3"})
+
+
+def test_zero_shot_codewords_support_more_than_nine_fine_types():
+    from haireder.experiments.baselines import zero_shot_choices
+    from haireder.taxonomy import repository_taxonomy, use_taxonomy
+
+    class Tokenizer:
+        def encode(self, text, **kwargs):
+            return [ord(character) for character in text]
+
+    with use_taxonomy(
+        repository_taxonomy({f"Link {i:02}": "definition" for i in range(14)})
+    ):
+        choices, ids = zero_shot_choices(Tokenizer())
+    assert len(choices) == len(set(ids)) == 15 and all(
+        len(code) == 1 for code in choices
+    )
+
+
+def test_formal_prediction_projects_fine_label_and_gold_to_six_classes():
+    from haireder.experiments.evaluation import final_category_metrics
+    from haireder.experiments.runner import score
+    from haireder.taxonomy import (
+        repository_taxonomy,
+        resolve_final_label_mapping,
+        use_taxonomy,
+    )
+
+    class Predictor:
+        def infer(self, row, index):
+            assert "label" not in row and "final_label" not in row
+            return dict(row, predicted_label="Block", confidence=0.7)
+
+    vocabulary = repository_taxonomy({"Block": "blocks", "Cause": "causes"})
+    mapping = resolve_final_label_mapping(vocabulary.labels)
+    candidates = [dict(item("a"), label="Cause"), dict(item("b"), label="No-Link")]
+    cfg = {"confidence": {"sbert": {}}}
+    with use_taxonomy(vocabulary):
+        unlabeled = score(
+            Predictor(), candidates[:1], [], cfg, None, {}, final_labels=mapping
+        )[0]
+        assert unlabeled["predicted_label"] == "Block"
+        assert unlabeled["final_label"] == "Temporal/Causal"
+        assert "gold_label" not in unlabeled and "final_gold_label" not in unlabeled
+        rows = score(
+            Predictor(),
+            candidates,
+            [],
+            cfg,
+            None,
+            {},
+            labels=True,
+            final_labels=mapping,
+        )
+    assert [r["gold_label"] for r in rows] == ["Cause", "No-Link"]
+    assert [r["final_gold_label"] for r in rows] == ["Temporal/Causal", "None"]
+    assert final_category_metrics(rows)["accuracy"] == 0.5
+    from haireder.evaluation.metrics import render_metrics_markdown
+    from haireder.experiments.evaluation import aggregate_repository_evaluations
+
+    summary = aggregate_repository_evaluations({"R": final_category_metrics(rows)})
+    report = render_metrics_markdown(
+        {"overall": dict(summary, final_categories=summary)}
+    )
+    assert "## Overall final categories" in report and "- Accuracy: `0.5`" in report
+
+
+def test_final_label_mapping_requires_explicit_destination_for_new_jira_type():
+    from haireder.taxonomy import resolve_final_label_mapping
+
+    with pytest.raises(ValueError, match="Needs Triage"):
+        resolve_final_label_mapping(["No-Link", "Needs Triage"])
+    assert resolve_final_label_mapping(
+        ["No-Link", "Needs Triage"], {"Needs Triage": "Workflow"}
+    ) == {"No-Link": "None", "Needs Triage": "Workflow"}
+    with pytest.raises(ValueError, match="Invalid final category"):
+        resolve_final_label_mapping(["No-Link", "Block"], {"Block": "None"})

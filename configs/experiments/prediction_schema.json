@@ -31,25 +31,11 @@
     },
     "gold_label": {
       "type": "string",
-      "enum": [
-        "None",
-        "General Relation",
-        "Duplication",
-        "Composition",
-        "Temporal/Causal",
-        "Workflow"
-      ]
+      "minLength": 1
     },
     "predicted_label": {
       "type": "string",
-      "enum": [
-        "None",
-        "General Relation",
-        "Duplication",
-        "Composition",
-        "Temporal/Causal",
-        "Workflow"
-      ]
+      "minLength": 1
     },
     "confidence": {
       "type": "number",
@@ -76,7 +62,40 @@
     },
     "raw_output": {},
     "parsed_output": {},
-    "error": {}
+    "error": {},
+    "final_label": {
+      "type": "string",
+      "enum": [
+        "None",
+        "General Relation",
+        "Duplication",
+        "Composition",
+        "Temporal/Causal",
+        "Workflow"
+      ]
+    },
+    "final_gold_label": {
+      "type": "string",
+      "enum": [
+        "None",
+        "General Relation",
+        "Duplication",
+        "Composition",
+        "Temporal/Causal",
+        "Workflow"
+      ]
+    },
+    "final_accepted_label": {
+      "type": "string",
+      "enum": [
+        "None",
+        "General Relation",
+        "Duplication",
+        "Composition",
+        "Temporal/Causal",
+        "Workflow"
+      ]
+    }
   },
   "additionalProperties": true
 }

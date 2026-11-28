@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import active_labels
 from .prompts import render_role_template
 
 
@@ -19,7 +19,6 @@ def _first_json_object(text: str) -> str:
         return text[start:start + end]
     except ValueError:
         return text[start:].strip()
-
 
 
 def render_critic_prompt(
@@ -38,9 +37,9 @@ def build_critic_target_payload(
     rationale: str | None = None,
 ) -> dict[str, str]:
     gold_label = str(row["label"])
-    if gold_label not in LABELS:
+    if gold_label not in active_labels():
         raise ValueError(f"Unknown label: {gold_label}")
-    if proposer_label not in LABELS:
+    if proposer_label not in active_labels():
         raise ValueError(f"Unknown proposer label: {proposer_label}")
     stance = "endorse" if proposer_label == gold_label else "challenge"
     if rationale is None:
@@ -68,7 +67,7 @@ def parse_critic_output(raw_output: str, confidence_map: dict[str, float]) -> di
         if stance not in VALID_STANCES:
             raise ValueError(f"invalid critic stance: {stance}")
         predicted_label = str(parsed_output.get("label") or "")
-        if predicted_label not in LABELS:
+        if predicted_label not in active_labels():
             raise ValueError(f"invalid predicted label: {predicted_label}")
         verbal_confidence = str(parsed_output.get("verbal_confidence") or "")
         if verbal_confidence not in VALID_CONFIDENCE_LEVELS or verbal_confidence not in confidence_map:

@@ -8,12 +8,12 @@ from copy import deepcopy
 from typing import Any
 
 from haireder.augmentation import augment_minority_classes
-from haireder.taxonomy.labels import LABELS
+from haireder.taxonomy.labels import active_labels
 
 
 def pool_record_to_training_row(record: dict[str, Any], *, split: str = "online") -> dict[str, Any]:
     label = str(record.get("accepted_label") or record.get("label") or "")
-    if label not in LABELS:
+    if label not in active_labels():
         raise ValueError(f"Unknown label in pool record: {label}")
     row = {
         "pair_id": record["pair_id"],
@@ -23,7 +23,6 @@ def pool_record_to_training_row(record: dict[str, Any], *, split: str = "online"
         "issue_i": record.get("issue_i"),
         "issue_j": record.get("issue_j"),
         "label": label,
-        "gold_label": label,
         "accepted_label": label,
         "source": "online_learning_pool_replay",
         "transcript": record.get("transcript"),
@@ -34,17 +33,24 @@ def pool_record_to_training_row(record: dict[str, Any], *, split: str = "online"
         "review_detail": record.get("review_detail"),
         "decision_path": record.get("decision_path"),
         "analyst_status": record.get("analyst_status"),
+        "validated": record.get("validated"),
+        "label_source": record.get("label_source"),
     }
     return row
+
+
+def eligible_refresh_rows(rows):
+    """Only reviewed, audited, or original labelled examples are training evidence."""
+    return [r for r in rows if r.get("validated") is True]
 
 
 def _accepted_to_training_row(row: dict[str, Any]) -> dict[str, Any]:
     output = deepcopy(row)
     label = str(output.get("accepted_label") or output.get("gold_label") or output.get("label") or "")
-    if label not in LABELS:
+    if label not in active_labels():
         raise ValueError(f"Unknown accepted label: {label}")
     output["label"] = label
-    output["gold_label"] = label
+    output.pop("gold_label", None)
     output["accepted_label"] = label
     output["source"] = output.get("source") or "online_learning_accepted_decision"
     return output
@@ -134,13 +140,26 @@ def build_refresh_corpus(
         "accepted_input_rows": len(accepted_rows),
         "pool_input_rows": len(pool_records),
         "selected_new_rows": len(selected_new),
-        "selected_new_sources": dict(Counter(r.get("review_source") or "unspecified" for r in selected_new)),
+        "selected_new_sources": dict(
+            Counter(r.get("review_source") or "unspecified" for r in selected_new)
+        ),
         "selected_replay_rows": len(selected_replay),
+        "target_replay_rows": (
+            int(round(len(new_rows) * replay_ratio / max(new_data_ratio, 0.0001)))
+            if max_rows is None
+            else max(0, max_rows - len(selected_new))
+        ),
         "distinct_historical_candidates": len(historical),
-        "achieved_replay_fraction": len(selected_replay) / (len(selected_new) + len(selected_replay)) if selected_new or selected_replay else None,
+        "achieved_replay_fraction": (
+            len(selected_replay) / (len(selected_new) + len(selected_replay))
+            if selected_new or selected_replay
+            else None
+        ),
         "augmented_rows": len(augmented_rows),
         "output_rows": len(corpus),
-        "label_counts": dict(sorted(Counter(str(row.get("label") or "") for row in corpus).items())),
+        "label_counts": dict(
+            sorted(Counter(str(row.get("label") or "") for row in corpus).items())
+        ),
         "augment_to_balance": augment_to_balance,
         "augmentation": augmentation_summary,
     }

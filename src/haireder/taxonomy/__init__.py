@@ -1,5 +1,25 @@
 """Dependency taxonomy helpers."""
 
-from haireder.taxonomy.labels import LABELS, Taxonomy, load_taxonomy
+from .labels import (
+    LABELS,
+    NO_LINK,
+    Taxonomy,
+    active_labels,
+    active_taxonomy,
+    load_taxonomy,
+    repository_taxonomy,
+    resolve_final_label_mapping,
+    use_taxonomy,
+)
 
-__all__ = ["LABELS", "Taxonomy", "load_taxonomy"]
+__all__ = [
+    "LABELS",
+    "NO_LINK",
+    "Taxonomy",
+    "active_labels",
+    "active_taxonomy",
+    "load_taxonomy",
+    "repository_taxonomy",
+    "resolve_final_label_mapping",
+    "use_taxonomy",
+]

@@ -7,7 +7,6 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 
-
 def compute_self_evaluation_signal(
     judge_output: dict[str, object],
     confidence_map: dict[str, float],
@@ -16,7 +15,6 @@ def compute_self_evaluation_signal(
     if verbal_confidence not in confidence_map:
         raise ValueError(f"invalid verbal confidence: {verbal_confidence}")
     return float(confidence_map[verbal_confidence])
-
 
 
 def compute_inter_agent_agreement_signal(
@@ -39,13 +37,12 @@ def compute_inter_agent_agreement_signal(
             labels.append(label)
             if label is None:
                 none_label_rounds.append(f"round_{round_index}_{role}")
-        if judge_label and labels == [judge_label, judge_label]:
-            matches += weight
+        if judge_label:
+            matches += weight * labels.count(judge_label) / 2
 
     if total == 0.0:
         return 0.0, none_label_rounds
     return matches / total, none_label_rounds
-
 
 
 def compute_bootstrap_retrieval_similarity_signal(
@@ -85,7 +82,6 @@ def compute_bootstrap_retrieval_similarity_signal(
     return min(1.0, max(0.0, float(similarities.max()))), "tfidf_max_similarity"
 
 
-
 def compute_raw_confidence(*, s1: float, s2: float, s3: float, weights: dict[str, float]) -> float:
     raw_confidence = (
         float(weights["self_evaluation"]) * s1
@@ -93,7 +89,6 @@ def compute_raw_confidence(*, s1: float, s2: float, s3: float, weights: dict[str
         + float(weights["retrieval_similarity"]) * s3
     )
     return min(1.0, max(0.0, raw_confidence))
-
 
 
 def assign_confidence_region(confidence: float, *, tau_low: float, tau_high: float) -> str:

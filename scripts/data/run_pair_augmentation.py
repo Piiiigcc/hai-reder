@@ -92,7 +92,7 @@ def main() -> int:
     existing_augmented_rows = []
     force_regenerate = bool(args.force_regenerate or args.force_rerun)
     if formal:
-        from haireder.experiments.augmentation import generate_pairs
+        from haireder.experiments.augmentation import generate_repository_pairs
         from haireder.experiments.stages import run_lock
 
         if generator_backend != "llm" or any(
@@ -120,22 +120,20 @@ def main() -> int:
                 "run_%Y%m%dT%H%M%S%fZ"
             )
         with run_lock(batches):
-            augmented = generate_pairs(
+            augmented, balances = generate_repository_pairs(
                 rows,
+                input_path.parent / "formal_manifest.json",
                 batches,
                 experiment_config,
                 seed=args.seed,
                 human_sample=augmentation_config.get("manual_review_sample_size", 100),
             )
-            balance = json.loads((batches / "balance.json").read_text())
             summary = dict(
-                balance,
+                by_repository=balances,
                 generated_rows=len(augmented),
                 generated_by_label=dict(Counter(r["label"] for r in augmented)),
-                target_counts=dict.fromkeys(
-                    balance["counts_before"], balance["target_per_class"]
-                ),
-                rejected_rows=balance["attempts"] - len(augmented),
+                rejected_rows=sum(b["attempts"] for b in balances.values())
+                - len(augmented),
                 include_none=True,
                 generation_directory=str(batches),
                 input_path=str(input_path),

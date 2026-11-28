@@ -25,6 +25,7 @@ from haireder.online_learning.retrieval import (
     format_examples_for_role,
     _apply_role_ranking,
 )
+from haireder.taxonomy import NO_LINK
 from haireder.training.context import fit_prompt
 from haireder.training.lora_trainer import (
     train_role_adapter,
@@ -98,6 +99,7 @@ class ExampleIndex:
                 (record, float(sim))
                 for record, sim in zip(self.pool, self.matrix @ vector)
                 if record["pair_id"] != row["pair_id"]
+                and record.get("repo") == row.get("repo")
             ),
             key=lambda x: (-x[1], x[0]["pair_id"]),
         )
@@ -185,6 +187,17 @@ class RoleSystem:
             if parsed["error"] is None:
                 try:
                     verify_quotes(parsed["parsed_output"], row)
+                    if role == "critic":
+                        stance = parsed["parsed_output"]["stance"]
+                        same = parsed["predicted_label"] == argument["label"]
+                        previous = argument.get("previous_critic")
+                        if same != (stance in {"endorse", "concede"}) or (
+                            stance == "concede"
+                            and (not previous or previous["stance"] != "challenge")
+                        ):
+                            raise ValueError(
+                                "Critic stance must match its label and a concession requires a prior challenge"
+                            )
                     if role == "judge":
                         agreed = agreed_label(argument)
                         if agreed is not None and parsed["predicted_label"] != agreed:
@@ -223,7 +236,10 @@ class RoleSystem:
             return self.turn("proposer", r, previous, ranked)
 
         def critique(r, p, i, t):
-            return self.turn("critic", r, p["parsed_output"], ranked)
+            argument = dict(p["parsed_output"])
+            if i:
+                argument["previous_critic"] = t["rounds"][-1]["critic"]["parsed_output"]
+            return self.turn("critic", r, argument, ranked)
 
         return run_arguments(row, propose, critique, self.rounds)
 
@@ -406,7 +422,9 @@ def train_roles(rows, directory, model_cfg, cfg, *, parents=None, single=False):
                     evidence[r["pair_id"]] = t
                     # Keep all errors/uncertain cases and a reproducible subset of confident endorsements.
                     if (
-                        t["predicted_label"] != r["label"]
+                        r["label"] in {NO_LINK, "None"}
+                        or r.get("analyst_status") == "corrected"
+                        or t["predicted_label"] != r["label"]
                         or t["confidence"] <= 0.5
                         or r.get("review_source") == "low_review"
                         or any(
@@ -419,8 +437,24 @@ def train_roles(rows, directory, model_cfg, cfg, *, parents=None, single=False):
                 else:
                     t = prior if prior_rounds else system.arguments(r)
                     evidence[r["pair_id"]] = t
-                    if agreed_label(t) in (None, r["label"]):
-                        arguments[r["pair_id"]] = t
+                    arguments[r["pair_id"]] = t
+            if role == "critic" and not parents:
+                by_id = {r["pair_id"]: r for r in rows}
+                negatives = [
+                    k for k in arguments if by_id[k]["label"] in {NO_LINK, "None"}
+                ]
+                # Retain all negatives and enough positive contrasts to keep negatives the majority.
+                if negatives:
+                    negative_ids = set(negatives)
+                    positives = [k for k in arguments if k not in negative_ids]
+                    positives.sort(
+                        key=lambda k: (
+                            evidence[k]["predicted_label"] == by_id[k]["label"],
+                            fingerprint(k),
+                        )
+                    )
+                    keep = set(negatives + positives[: max(0, len(negatives) - 1)])
+                    arguments = {k: v for k, v in arguments.items() if k in keep}
             write_jsonl(
                 directory / f"{role}_observations.jsonl",
                 [
@@ -449,8 +483,12 @@ def train_roles(rows, directory, model_cfg, cfg, *, parents=None, single=False):
                     r, json.dumps(arg, ensure_ascii=False), templates[role]
                 )
             else:
+                judge_template = templates[role].replace(
+                    "When the debate ends in agreement or an explicit concession, formalise the agreed label.",
+                    "Decide from the issue evidence even when both agents agree on an incorrect label.",
+                )
                 prompt = render_judge_prompt(
-                    r, compact_transcript_for_judge(arg), templates[role]
+                    r, compact_transcript_for_judge(arg), judge_template
                 )
             target, proof = grounded_target(
                 teacher,
@@ -476,6 +514,17 @@ def train_roles(rows, directory, model_cfg, cfg, *, parents=None, single=False):
         if not examples:
             raise ValueError(f"No authentic training examples for {role}")
         write_jsonl(directory / f"{role}_examples.jsonl", examples)
+        write_json(
+            directory / f"{role}_mixture.json",
+            dict(
+                label_counts=dict(Counter(r["gold_label"] for r in examples)),
+                corrected_count=sum(
+                    r.get("analyst_status") == "corrected"
+                    and (role == "proposer" or r["pair_id"] in arguments)
+                    for r in rows
+                ),
+            ),
+        )
         path = directory / role
         meta = train_role_adapter(
             examples,

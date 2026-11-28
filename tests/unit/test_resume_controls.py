@@ -61,6 +61,8 @@ def test_train_role_adapter_passes_4bit_quantization_config_when_enabled(monkeyp
 
     fake_transformers = types.ModuleType("transformers")
     fake_transformers.BitsAndBytesConfig = BitsAndBytesConfig
+    seed_calls = []
+    fake_transformers.set_seed = seed_calls.append
     fake_torch = types.ModuleType("torch")
     fake_torch.float16 = FakeDType("float16")
     fake_torch.bfloat16 = FakeDType("bfloat16")
@@ -107,6 +109,7 @@ def test_train_role_adapter_passes_4bit_quantization_config_when_enabled(monkeyp
             self.calls: list[dict[str, object]] = []
 
         def from_pretrained(self, model_name: str, **kwargs):
+            assert seed_calls == [42]
             self.calls.append({"model_name": model_name, "kwargs": kwargs})
             return self.model
 
@@ -133,8 +136,9 @@ def test_train_role_adapter_passes_4bit_quantization_config_when_enabled(monkeyp
     class DummyTaskType:
         CAUSAL_LM = "causal_lm"
 
-    import peft
-    monkeypatch.setattr(peft, "prepare_model_for_kbit_training",lambda model, **kwargs: model)
+    fake_peft = types.ModuleType("peft")
+    fake_peft.prepare_model_for_kbit_training = lambda model, **kwargs: model
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
     tokenizer = DummyTokenizer()
     model = DummyModel()
     auto_tokenizer = DummyAutoTokenizer(tokenizer)

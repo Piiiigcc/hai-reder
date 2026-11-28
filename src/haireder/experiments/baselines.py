@@ -2,14 +2,24 @@
 
 import json
 import math
+from tempfile import TemporaryDirectory
 from datetime import datetime
+from itertools import product
+from string import ascii_letters, ascii_uppercase, digits
 from pathlib import Path
 
 from haireder.baselines.tfidf_logreg import TfidfLogRegBaseline
-from haireder.taxonomy import LABELS
+from haireder.taxonomy import active_labels
 from haireder.utils.io import write_json, write_jsonl
 from haireder.utils.model_versions import revision_kwargs
-from .evaluation import reject_substituted_turns, validate_predictions, evaluation
+from .evaluation import (
+    aggregate_repository_evaluations,
+    evaluation,
+    final_category_metrics,
+    project_final_labels,
+    reject_substituted_turns,
+    validate_predictions,
+)
 from .review import fingerprint
 
 
@@ -26,7 +36,7 @@ def cumulative_supervision(initial, accepted, test):
             or r.get("analyst_simulation")
             or r.get("decision_path")
             not in ("low_review", "medium_review", "medium_promoted", "high_auto")
-            or r.get("accepted_label") not in LABELS
+            or r.get("accepted_label") not in active_labels()
         ):
             raise ValueError("Unverified online supervision")
         if r["decision_path"] in ("low_review", "medium_review"):
@@ -70,14 +80,110 @@ def cumulative_supervision(initial, accepted, test):
     return rows
 
 
+PAPER_BASELINES = ("tfidf", "bert", "tldbert", "zero_shot")
+BERT_BASE = "google-bert/bert-base-uncased"
+
+
+def full_supervision(splits):
+    """Return every pre-test gold-labelled pair from one repository."""
+    ranges = {"train": range(1, 4), "validation": range(4, 5), "online": range(5, 29)}
+    rows = []
+    for split, windows in ranges.items():
+        for row in splits[split]:
+            if (
+                row["split"] != split
+                or row["window"] not in {f"W{i}" for i in windows}
+                or row["label"] not in active_labels()
+            ):
+                raise ValueError(
+                    "Baseline supervision must be gold-labelled W1–W28 candidates"
+                )
+            rows.append(row)
+    if len({r["pair_id"] for r in rows}) != len(rows):
+        raise ValueError("Duplicate full-supervision candidates")
+    if {r["pair_id"] for r in rows} & {r["pair_id"] for r in splits["test"]}:
+        raise ValueError("Held-out pair in baseline supervision")
+    return rows
+
+
+def jira_pretraining_texts(training, test):
+    held_out = {r[side]["id"] for r in test for side in ("issue_i", "issue_j")}
+    texts = {}
+    for row in training:
+        for side in ("issue_i", "issue_j"):
+            issue = row[side]
+            if issue["id"] not in held_out and issue["text"].strip():
+                texts[issue["id"]] = issue["text"]
+    return sorted(texts.items())
+
+
+def pretrain_jira_bert(
+    training, test, model_name, directory, *, device, batch_size, seed=42
+):
+    """Reproduce further pretraining with masked language modeling on pre-test Jira text."""
+    import torch
+    from transformers import (
+        AutoModelForMaskedLM,
+        AutoTokenizer,
+        DataCollatorForLanguageModeling,
+        set_seed,
+    )
+
+    records = jira_pretraining_texts(training, test)
+    if not records:
+        raise ValueError(
+            "TLDBERT requires pre-test Jira text outside held-out endpoints"
+        )
+    set_seed(seed)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, **revision_kwargs(model_name))
+    model = AutoModelForMaskedLM.from_pretrained(
+        model_name, **revision_kwargs(model_name)
+    ).to(device)
+    collator = DataCollatorForLanguageModeling(
+        tokenizer=tokenizer, mlm_probability=0.15
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-5)
+    order = torch.randperm(len(records)).tolist()
+    steps = 0
+    model.train()
+    for start in range(0, len(order), batch_size):
+        data = [
+            tokenizer(records[i][1], truncation=True, max_length=256)
+            for i in order[start : start + batch_size]
+        ]
+        batch = {k: v.to(device) for k, v in collator(data).items()}
+        if not (batch["labels"] != -100).any():
+            continue
+        optimizer.zero_grad(set_to_none=True)
+        loss = model(**batch).loss
+        loss.backward()
+        optimizer.step()
+        steps += 1
+    if not steps:
+        raise RuntimeError("TLDBERT masked language modeling performed no optimization")
+    model.save_pretrained(directory)
+    tokenizer.save_pretrained(directory)
+    return dict(
+        method="jira_masked_language_modeling",
+        base_model=model_name,
+        **revision_kwargs(model_name),
+        issue_count=len(records),
+        corpus_hash=fingerprint(records),
+        optimizer_steps=steps,
+        epochs=1,
+        seed=seed,
+        source="unique W1–W28 Jira issue texts excluding held-out endpoints",
+    )
+
+
 def prediction(row, probabilities, name):
     if (
-        len(probabilities) != len(LABELS)
+        len(probabilities) != len(active_labels())
         or any(not 0 <= p <= 1 for p in probabilities)
         or not math.isclose(sum(probabilities), 1.0, abs_tol=1e-5)
     ):
         raise ValueError(f"Invalid class probabilities for {row['pair_id']}")
-    idx = max(range(len(LABELS)), key=probabilities.__getitem__)
+    idx = max(range(len(active_labels())), key=probabilities.__getitem__)
     return dict(
         pair_id=row["pair_id"],
         repo=row["repo"],
@@ -86,9 +192,9 @@ def prediction(row, probabilities, name):
         issue_i=row["issue_i"],
         issue_j=row["issue_j"],
         gold_label=row["label"],
-        predicted_label=LABELS[idx],
+        predicted_label=active_labels()[idx],
         confidence=float(probabilities[idx]),
-        probabilities=dict(zip(LABELS, map(float, probabilities))),
+        probabilities=dict(zip(active_labels(), map(float, probabilities))),
         method=name,
     )
 
@@ -112,9 +218,9 @@ def bert_predictions(
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name,
         **revision_kwargs(model_name),
-        num_labels=len(LABELS),
-        id2label=dict(enumerate(LABELS)),
-        label2id={l: i for i, l in enumerate(LABELS)},
+        num_labels=len(active_labels()),
+        id2label=dict(enumerate(active_labels())),
+        label2id={l: i for i, l in enumerate(active_labels())},
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
 
@@ -136,7 +242,7 @@ def bert_predictions(
         for i in range(0, len(order), batch_size):
             batch = [training[j] for j in order[i : i + batch_size]]
             labels = torch.tensor(
-                [LABELS.index(r["label"]) for r in batch], device=device
+                [active_labels().index(r["label"]) for r in batch], device=device
             )
             optimizer.zero_grad(set_to_none=True)
             loss = model(**inputs(batch), labels=labels).loss
@@ -164,7 +270,26 @@ def bert_predictions(
     )
 
 
-def zero_prefix(tokenizer, row):
+def zero_shot_choices(tokenizer):
+    """Assign unique one-token answer codes without introducing prefix-biased choices."""
+    distinct = {}
+    codes = [
+        *ascii_uppercase,
+        *digits,
+        *ascii_letters[:26],
+        *("".join(pair) for pair in product(ascii_uppercase, repeat=2)),
+    ]
+    labels = active_labels()
+    for code in codes:
+        tokens = tokenizer.encode(code, add_special_tokens=False)
+        if len(tokens) == 1:
+            distinct.setdefault(tokens[0], code)
+        if len(distinct) == len(labels):
+            return dict(zip(distinct.values(), labels, strict=True)), list(distinct)
+    raise ValueError("Tokenizer lacks enough distinct single-token label codes")
+
+
+def zero_prefix(tokenizer, row, choices=None):
     texts = [
         tokenizer.decode(
             tokenizer.encode(row[k]["text"], add_special_tokens=False)[:750]
@@ -172,8 +297,11 @@ def zero_prefix(tokenizer, row):
         for k in ("issue_i", "issue_j")
     ]
     question = (
-        "Select the dependency label. Reply with its number only. "
-        + json.dumps(dict(enumerate(LABELS, 1)))
+        "Select the dependency label. Reply with its code only. "
+        + json.dumps(
+            choices if choices is not None else zero_shot_choices(tokenizer)[0],
+            ensure_ascii=False,
+        )
         + "\nRequirement A: "
         + texts[0]
         + "\nRequirement B: "
@@ -188,7 +316,7 @@ def zero_prefix(tokenizer, row):
 
 
 def zero_predictions(test, model_name, *, device="cpu", model_config=None):
-    """Compare summed conditional log probabilities of the six numeric choice tokens."""
+    """Classify by next-token likelihood over unique answer codes."""
     from haireder.training.lora_trainer import _build_inference_model_kwargs
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -202,26 +330,12 @@ def zero_predictions(test, model_name, *, device="cpu", model_config=None):
         model.to(device)
     model.eval()
     result = []
-    answers = [tokenizer.encode(str(i), add_special_tokens=False) for i in range(1, 7)]
+    choices, answer_tokens = zero_shot_choices(tokenizer)
     for row in test:
-        prefix = zero_prefix(tokenizer, row)
+        prefix = zero_prefix(tokenizer, row, choices)
         with torch.inference_mode():
-            if all(len(ids) == 1 for ids in answers):
-                logits = model(torch.tensor([prefix], device=model.device)).logits[
-                    0, -1
-                ]
-                scores = logits[[ids[0] for ids in answers]]
-            else:
-                scores = []
-                for ids in answers:
-                    sequence = torch.tensor([prefix + ids], device=model.device)
-                    logp = (
-                        model(sequence).logits[0, len(prefix) - 1 : -1].log_softmax(-1)
-                    )
-                    scores.append(
-                        logp[torch.arange(len(ids), device=model.device), ids].sum()
-                    )
-                scores = torch.stack(scores)
+            logits = model(torch.tensor([prefix], device=model.device)).logits[0, -1]
+            scores = logits[answer_tokens]
             result.append(
                 prediction(
                     row,
@@ -234,8 +348,30 @@ def zero_predictions(test, model_name, *, device="cpu", model_config=None):
         **revision_kwargs(model_name),
         adapter=None,
         train_examples=0,
-        choices=dict(enumerate(LABELS, 1)),
+        choices=choices,
     )
+
+
+def aggregate_baseline_metrics(repositories):
+    result = aggregate_repository_evaluations(repositories)
+    if repositories and all(
+        "final_categories" in metrics for metrics in repositories.values()
+    ):
+        result["final_categories"] = aggregate_repository_evaluations(
+            {
+                repo: metrics["final_categories"]
+                for repo, metrics in repositories.items()
+            }
+        )
+    return result
+
+
+def baseline_results(rows, final_labels):
+    metrics = evaluation(rows)
+    if final_labels is not None:
+        rows = [project_final_labels(r, final_labels) for r in rows]
+        metrics["final_categories"] = final_category_metrics(rows)
+    return rows, metrics
 
 
 def run_baseline(
@@ -247,11 +383,13 @@ def run_baseline(
     *,
     device="cpu",
     model_cfg=None,
-    bert_model="google-bert/bert-base-uncased",
+    bert_model=BERT_BASE,
     zero_model="Qwen/Qwen2.5-7B-Instruct",
     epochs=3,
     batch_size=8,
     test_total=None,
+    gold_supervision=None,
+    final_labels=None,
 ):
     test_total = len(test) if test_total is None else test_total
     if not 0 < len(test) <= test_total:
@@ -259,7 +397,13 @@ def run_baseline(
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     training = (
-        [] if method == "zero_shot" else cumulative_supervision(initial, accepted, test)
+        []
+        if method == "zero_shot"
+        else (
+            gold_supervision
+            if gold_supervision is not None
+            else cumulative_supervision(initial, accepted, test)
+        )
     )
     if method == "tfidf":
         model = TfidfLogRegBaseline().fit(training)
@@ -276,6 +420,28 @@ def run_baseline(
             epochs=epochs,
             batch_size=batch_size,
         )
+    elif method == "tldbert":
+        if gold_supervision is None:
+            raise ValueError("TLDBERT requires full pre-test gold supervision")
+        with TemporaryDirectory(prefix="tldbert-", dir=directory) as temporary:
+            receipt = pretrain_jira_bert(
+                training,
+                test,
+                bert_model,
+                temporary,
+                device=device,
+                batch_size=batch_size,
+            )
+            rows, detail = bert_predictions(
+                training,
+                test,
+                temporary,
+                device=device,
+                epochs=epochs,
+                batch_size=batch_size,
+            )
+        rows = [dict(r, method="tldbert_jira_adapted") for r in rows]
+        detail = dict(detail, model=bert_model, jira_pretraining=receipt)
     elif method == "zero_shot":
         rows, detail = zero_predictions(
             test, zero_model, device=device, model_config=model_cfg
@@ -283,13 +449,23 @@ def run_baseline(
     else:
         raise ValueError(method)
     validate_predictions(test, rows)
+    rows, metrics = baseline_results(rows, final_labels)
     write_jsonl(directory / "predictions.jsonl", rows)
-    write_json(directory / "metrics.json", evaluation(rows))
+    write_json(directory / "metrics.json", metrics)
     write_json(
         directory / "supervision.json",
         dict(
             method=method,
             training_count=len(training),
+            supervision_protocol=(
+                "zero_shot"
+                if method == "zero_shot"
+                else (
+                    "pre_test_gold_W1_W28"
+                    if gold_supervision is not None
+                    else "accepted_diagnostic_labels"
+                )
+            ),
             train_hash=fingerprint([(r["pair_id"], r["label"]) for r in training]),
             test_hash=fingerprint(test),
             test_total=test_total,
@@ -315,11 +491,8 @@ def zero_mlx_predictions(test, model_name, *, batch_size=4):
     model, tokenizer = MLXClient(model_name).bundle()
     if model.model_type != "qwen2":
         raise ValueError("The Apple acceleration path targets the Qwen2 family")
-    tokens = [tokenizer.encode(str(i), add_special_tokens=False) for i in range(1, 7)]
-    if any(len(t) != 1 for t in tokens):
-        raise ValueError("Choice labels must be single tokens for batched MLX scoring")
-    words = [t[0] for t in tokens]
-    sequences = [zero_prefix(tokenizer, r) for r in test]
+    choices, words = zero_shot_choices(tokenizer)
+    sequences = [zero_prefix(tokenizer, r, choices) for r in test]
     order = sorted(range(len(test)), key=lambda i: len(sequences[i]))
     out = [None] * len(order)
     for start in range(0, len(order), batch_size):
@@ -365,6 +538,6 @@ def zero_mlx_predictions(test, model_name, *, batch_size=4):
         quantization="4-bit group quantized",
         adapter=None,
         train_examples=0,
-        choices=dict(enumerate(LABELS, 1)),
+        choices=choices,
         causal_prefill_block=256,
     )

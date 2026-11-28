@@ -16,6 +16,8 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from haireder.data.formal import final_labels_for_manifest
+from haireder.taxonomy import LABELS, repository_taxonomy, use_taxonomy
 from haireder.utils.config import resolve_path
 
 
@@ -25,6 +27,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--schema", default="configs/experiments/prediction_schema.json")
     parser.add_argument("--max-errors", type=int, default=10)
     parser.add_argument("--expected", help="Check one prediction file against its exact labelled input cohort")
+    parser.add_argument(
+        "--manifest", help="Formal cohort manifest declaring repository labels"
+    )
     return parser.parse_args()
 
 
@@ -32,6 +37,11 @@ def main() -> int:
     args = parse_args()
     with resolve_path(args.schema).open("r", encoding="utf-8") as handle:
         schema = json.load(handle)
+    manifest = (
+        json.loads(resolve_path(args.manifest).read_text()) if args.manifest else None
+    )
+    vocabularies = manifest["repository_label_definitions"] if manifest else None
+    final_labels = final_labels_for_manifest(manifest) if manifest else None
     validator = Draft202012Validator(schema)
     errors = []
     rows = 0
@@ -63,6 +73,42 @@ def main() -> int:
                 confidence = row.get("confidence")
                 if not isinstance(confidence, int | float) or not 0 <= confidence <= 1:
                     bad_confidence += 1
+                labels = (
+                    vocabularies.get(row.get("repo"), {})
+                    if vocabularies is not None
+                    else LABELS
+                )
+                if any(
+                    row.get(k) not in labels for k in ("gold_label", "predicted_label")
+                ):
+                    errors.append(
+                        dict(
+                            path=str(path),
+                            line=line_number,
+                            pair_id=key,
+                            message="Label outside the applicable repository vocabulary",
+                        )
+                    )
+                if (
+                    final_labels is not None
+                    and {"final_label", "final_gold_label"} & row.keys()
+                ):
+                    if any(
+                        final_field not in row
+                        or row[final_field] != final_labels.get(row.get(fine_field))
+                        for final_field, fine_field in (
+                            ("final_label", "predicted_label"),
+                            ("final_gold_label", "gold_label"),
+                        )
+                    ):
+                        errors.append(
+                            dict(
+                                path=str(path),
+                                line=line_number,
+                                pair_id=key,
+                                message="Final category disagrees with the cohort mapping",
+                            )
+                        )
                 for error in validator.iter_errors(row):
                     errors.append(
                         {
@@ -95,7 +141,23 @@ def main() -> int:
         from haireder.utils.io import read_jsonl
         if len(args.predictions)!=1:
             raise ValueError("--expected requires exactly one prediction file")
-        validate_predictions(read_jsonl(resolve_path(args.expected)),read_jsonl(resolve_path(args.predictions[0])))
+        expected = read_jsonl(resolve_path(args.expected))
+        predicted = read_jsonl(resolve_path(args.predictions[0]))
+        if vocabularies is None:
+            validate_predictions(expected, predicted)
+        else:
+            repositories = {r["repo"] for r in expected}
+            if (
+                repositories != {r["repo"] for r in predicted}
+                or not repositories <= vocabularies.keys()
+            ):
+                raise ValueError("Unexpected repository coverage")
+            for repo in repositories:
+                with use_taxonomy(repository_taxonomy(vocabularies[repo])):
+                    validate_predictions(
+                        [r for r in expected if r["repo"] == repo],
+                        [r for r in predicted if r["repo"] == repo],
+                    )
     return 0
 
 

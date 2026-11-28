@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Any
 
-from haireder.taxonomy.labels import LABELS
+from haireder.taxonomy.labels import active_labels
 
 
 def _accepted_label(row: dict[str, Any]) -> str:
     label = str(row.get("accepted_label") or row.get("label") or row.get("gold_label") or "")
-    if label not in LABELS:
+    if label not in active_labels():
         raise ValueError(f"Unknown label for pool record: {label}")
     return label
 
@@ -39,7 +39,13 @@ def build_pool_record(
     """
     accepted_label = _accepted_label(row)
     review_source = str(row.get("review_source") or "unknown")
-    partition = "difficulty" if review_source in {"low_review", "medium_review"} or row.get("analyst_status") == "corrected" else "recency"
+    partition = (
+        "difficulty"
+        if row.get("confidence_region") == "low"
+        or review_source == "low_review"
+        or row.get("analyst_status") == "corrected"
+        else "recency"
+    )
     transcript = row.get("transcript")
     record = {
         "pair_id": row["pair_id"],
@@ -55,6 +61,8 @@ def build_pool_record(
         "confidence_region": row.get("confidence_region"),
         "review_source": review_source,
         "human_reviewed": row.get("human_reviewed") is True,
+        "validated": row.get("validated"),
+        "label_source": row.get("label_source"),
         "review_detail": row.get("review_detail"),
         "analyst_status": row.get("analyst_status"),
         "decision_path": row.get("decision_path"),
@@ -81,13 +89,19 @@ def compute_smoothed_label_quotas(
 ) -> dict[str, int]:
     """Allocate fixed capacity proportionally to smoothed accepted-label counts."""
     if capacity <= 0:
-        return {label: 0 for label in LABELS}
-    smoothed = {label: float(label_counts.get(label, 0)) + alpha for label in LABELS}
+        return {label: 0 for label in active_labels()}
+    smoothed = {
+        label: float(label_counts.get(label, 0)) + alpha for label in active_labels()
+    }
     total = sum(smoothed.values())
-    raw = {label: smoothed[label] * capacity / total for label in LABELS}
-    quotas = {label: int(raw[label]) for label in LABELS}
+    raw = {label: smoothed[label] * capacity / total for label in active_labels()}
+    quotas = {label: int(raw[label]) for label in active_labels()}
     remaining = capacity - sum(quotas.values())
-    order = sorted(LABELS, key=lambda label: (raw[label] - quotas[label], label), reverse=True)
+    order = sorted(
+        active_labels(),
+        key=lambda label: (raw[label] - quotas[label], label),
+        reverse=True,
+    )
     for label in order[:remaining]:
         quotas[label] += 1
     return quotas
@@ -114,7 +128,7 @@ def _select_partition_records(
         grouped[str(record.get("accepted_label") or record.get("label"))].append(record)
 
     selected: list[dict[str, Any]] = []
-    for label in LABELS:
+    for label in active_labels():
         candidates = grouped.get(label, [])
         if partition == "difficulty":
             candidates = sorted(

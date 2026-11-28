@@ -251,6 +251,11 @@ def train_role_adapter(
     default_data_collator = stack["default_data_collator"]
     get_peft_model = stack["get_peft_model"]
 
+    train_section = model_config["training"]
+    from transformers import set_seed
+
+    set_seed(int(train_section["seed"]))
+
     chosen_model = choose_base_model_name(model_config)
     device = _prepare_device(model_config)
     offline = _offline_kwargs()
@@ -264,7 +269,6 @@ def train_role_adapter(
     model = auto_model.from_pretrained(chosen_model, **revision_kwargs(chosen_model), **model_kwargs)
     if getattr(model.config, "pad_token_id", None) is None and tokenizer.pad_token_id is not None:
         model.config.pad_token_id = tokenizer.pad_token_id
-    train_section = model_config["training"]
     _enable_gradient_checkpointing_if_configured(model, train_section)
     if quantization_config is not None:
         from peft import prepare_model_for_kbit_training

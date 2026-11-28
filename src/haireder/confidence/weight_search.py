@@ -32,6 +32,7 @@ def search_confidence_weights(
     *,
     step: float = 0.1,
     n_bins: int = 10,
+    include_agreement: bool = True,
 ) -> dict[str, Any]:
     """Search for optimal confidence fusion weights by minimizing validation ECE.
 
@@ -43,9 +44,22 @@ def search_confidence_weights(
     Returns:
         Dict with 'best_weights', 'best_ece', 'n_evaluated', 'n_rows'.
     """
+    fallback = (
+        {
+            "self_evaluation": 0.34,
+            "inter_agent_agreement": 0.33,
+            "retrieval_similarity": 0.33,
+        }
+        if include_agreement
+        else {
+            "self_evaluation": 0.5,
+            "inter_agent_agreement": 0.0,
+            "retrieval_similarity": 0.5,
+        }
+    )
     if not validation_rows:
         return {
-            "best_weights": {"self_evaluation": 0.34, "inter_agent_agreement": 0.33, "retrieval_similarity": 0.33},
+            "best_weights": fallback,
             "best_ece": None,
             "n_evaluated": 0,
             "n_rows": 0,
@@ -53,6 +67,8 @@ def search_confidence_weights(
         }
 
     combinations = _generate_weight_combinations(step=step)
+    if not include_agreement:
+        combinations = [w for w in combinations if w["inter_agent_agreement"] == 0]
     best_weights = None
     best_ece = float("inf")
     best_brier = float("inf")
@@ -77,7 +93,7 @@ def search_confidence_weights(
             best_weights = dict(weights)
 
     if best_weights is None:
-        best_weights = {"self_evaluation": 0.34, "inter_agent_agreement": 0.33, "retrieval_similarity": 0.33}
+        best_weights = fallback
         best_ece = None
 
     return {

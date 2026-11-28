@@ -43,6 +43,12 @@ if __name__ == "__main__":
             if result
             else None
         )
+        stats["plausibility_rate"] = (
+            sum(r["plausible_pair"].strip().lower() == "yes" for r in result.values())
+            / len(result)
+            if result
+            else None
+        )
         stats["label_agreement"] = (
             sum(r["accepted_label"] == labels[k] for k, r in result.items())
             / len(result)

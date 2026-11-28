@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from haireder.taxonomy.labels import LABELS
+from haireder.taxonomy.labels import active_labels
 
 
 def _require_label(label: str) -> str:
-    if label not in LABELS:
+    if label not in active_labels():
         raise ValueError(f"Unknown accepted label: {label}")
     return label
 

@@ -93,3 +93,43 @@ class Stages:
         )
         write_json(self.path, self.state)
         return commit
+
+
+def materialize_shared_stage(cache, output, build, *, editable=()):
+    """Reuse exactly the same initial artifacts for experiments with the same recipe."""
+    from shutil import copy2
+
+    with run_lock(cache):
+        receipt = cache / "receipt.json"
+        cached = cache / "artifacts"
+        output.mkdir(parents=True, exist_ok=True)
+        editable = set(editable)
+        if receipt.exists():
+            hashes = json.loads(receipt.read_text())
+            if not hashes or any(
+                not (cached / name).is_file() or file_hash(cached / name) != digest
+                for name, digest in hashes.items()
+            ):
+                raise ValueError(f"Shared initial artifacts are corrupt: {cache}")
+            for name in hashes:
+                destination = output / name
+                if name in editable and destination.is_file():
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                copy2(cached / name, destination)
+        else:
+            artifacts = [str(path.relative_to(output)) for path in build(output)]
+            names = sorted(
+                set(artifacts)
+                | {name for name in editable if (output / name).is_file()}
+            )
+            if not artifacts:
+                raise ValueError("Shared initial stage produced no immutable artifacts")
+            hashes = {}
+            for name in names:
+                source, destination = output / name, cached / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                copy2(source, destination)
+                hashes[name] = file_hash(destination)
+            write_json(receipt, hashes)
+        return [output / name for name in hashes if name not in editable]
