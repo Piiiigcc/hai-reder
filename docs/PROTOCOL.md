@@ -4,7 +4,7 @@
 
 | 稿件 | 代码与证据 |
 | --- | --- |
-| §3.1、§4.2 有序工单对、细粒度标签 | [创建时快照](../scripts/data/build_creation_text.py)恢复标题、描述及记录链接。[队列构造](../src/haireder/data/formal.py)按两端较晚的创建时间分窗，定向并去重正例，并按仓库、窗口做 1:1 SBERT 难负例挖掘。 |
+| §3.1、§4.2 有序工单对、细粒度标签 | [创建时快照](../scripts/data/build_creation_text.py)恢复标题、描述及记录链接。[队列构造](../src/haireder/data/formal.py)按两端较晚的创建时间分窗。默认使用历史需求队列，保留每条底层关联的两个有序视图及其历史规范类型，并按仓库、窗口做 1:1 SBERT 难负例挖掘。稿件与历史镜像计数的差异见 [Table 1 追溯](TABLE1_RECONSTRUCTION.md)。 |
 | §3.2、§3.3 成对增强、三个角色及讨论 | [增强](../src/haireder/experiments/augmentation.py)按仓库和细粒度类改写、验证语义和方向并做 SBERT 过滤。[角色训练和检索](../src/haireder/experiments/roles.py)使用各仓角色 LoRA。正式讨论最多三轮。 |
 | §3.4 置信度 | [正式调度](../src/haireder/experiments/runner.py)按仓选择初始适配器，再汇总有 W4 样本的仓库拟合共享的融合权重和 Platt 参数。没有 W4 样本的仓库使用配置轮数，并沿用共享校准。 |
 | §3.5 人工审核和更新 | [Sprint 决策](../src/haireder/experiments/sprint.py)实现低置信审核、重推断和抽查。W5–W28 在线适配，W29–W32 冻结模型和检索池。 |

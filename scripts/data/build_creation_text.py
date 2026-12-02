@@ -18,7 +18,8 @@ from haireder.utils.config import load_yaml
 from haireder.data.windowing import parse_jira_datetime
 from datetime import datetime, timezone
 from haireder.utils.io import write_jsonl
-from extract_public_jira_requirements import LINK_TYPE_MAPPING
+from haireder.data.link_catalog import LINK_TYPE_MAPPING
+from extract_public_jira_requirements import REQUIREMENT_TYPES
 
 
 def creation_text(issue):
@@ -113,7 +114,7 @@ def recorded_links(fields, epic_fields=()):
     return result
 
 
-def source_rows(archive_path, repositories, end, counts):
+def source_rows(archive_path, repositories, end, counts, *, table1=False):
     end_at = datetime.fromisoformat(end).replace(tzinfo=timezone.utc)
     with zipfile.ZipFile(archive_path) as archive:
         fields = json.loads(
@@ -150,6 +151,9 @@ def source_rows(archive_path, repositories, end, counts):
                 fields = doc.get("fields")
                 if collection not in repositories or not fields or not doc.get("key"):
                     continue
+                issue_type = (fields.get("issuetype") or {}).get("name")
+                if table1 and issue_type not in REQUIREMENT_TYPES[collection]:
+                    continue
                 created = parse_jira_datetime(fields.get("created"))
                 if created is None or created >= end_at:
                     continue
@@ -167,6 +171,15 @@ def source_rows(archive_path, repositories, end, counts):
                     if values is not None
                     else "incomplete_history_or_text"
                 ] += 1
+                if table1:
+                    yield {
+                        "source": collection,
+                        "issue_key": doc["key"],
+                        "created": fields["created"],
+                        "creation_text": values,
+                        "recorded_targets": sorted({link["target"] for link in links}),
+                    }
+                    continue
                 yield {
                     "source": collection,
                     "issue_key": doc["key"],
@@ -183,13 +196,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dataset-config", default="configs/dataset/formal_6repos.yaml"
     )
-    parser.add_argument(
-        "--out", default="data/processed/public_jira/formal_issue_link_snapshot.jsonl"
-    )
+    parser.add_argument("--out")
     args = parser.parse_args()
     config = load_yaml(args.dataset_config)
     counts = Counter()
-    out = ROOT / args.out
+    out = ROOT / (args.out or config["raw_sources"]["creation_history"])
     import tempfile
 
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -205,6 +216,7 @@ if __name__ == "__main__":
                 set(config["target_repositories"]),
                 config["formal_run"]["end_date"],
                 counts,
+                table1=config.get("cohort_profile") == "table1",
             ),
         )
         tmp.replace(out)

@@ -15,12 +15,12 @@
 
 ## 开跑和续跑
 
-在[同一份冻结细粒度清单](DATA.md)完成核验后，运行以下命令。CUDA 环境可用 `python -c 'import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))'` 确认设备。默认小批量为 4。按相同参数和输出目录重新运行时，已完成阶段按哈希复用。变更设备、数据或训练配置时使用新输出目录。
+在[同一份冻结细粒度清单](DATA.md)完成核验且 `matches_frozen_samples` 为 `true` 后，运行以下命令。CUDA 环境可用 `python -c 'import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))'` 确认设备。默认小批量为 4。按相同参数和输出目录重新运行时，已完成阶段按哈希复用。变更设备、数据或训练配置时使用新输出目录。
 
 ```bash
 SPLITS=data/processed/splits/hailink_1128
-python scripts/evaluation/run_paper_baseline.py bert --data "$SPLITS" --device cuda --out outputs/rq1-rebuilt/bert
-python scripts/evaluation/run_paper_baseline.py tldbert --data "$SPLITS" --device cuda --out outputs/rq1-rebuilt/tldbert
+python scripts/evaluation/run_paper_baseline.py bert --data "$SPLITS" --device cuda --out outputs/rq1-table1/bert
+python scripts/evaluation/run_paper_baseline.py tldbert --data "$SPLITS" --device cuda --out outputs/rq1-table1/tldbert
 ```
 
 `--repo` 或 `--limit` 可做限定输出的诊断。它们不会缩短对应仓库的 30 轮开发选模预算，也不作为六仓正式结果。
@@ -35,4 +35,4 @@ python scripts/evaluation/run_paper_baseline.py tldbert --data "$SPLITS" --devic
 | `predictions.jsonl` | 逐对细粒度预测及金标，附五类链接加 None 的 `final_label` 与 `final_gold_label` |
 | `supervision.json` 与各仓 `training/checkpoint.json` | 实际训练和测试计数、窗口选择、语料与模型修订、权重文件校验和 |
 
-两条正式结果的全部仓库都应满足 `evaluated == test_total`，并互相匹配每仓的 `test_hash` 和 `train_hash`。引用稿件结果时同时记录数据核验报告的 `phase_manifest_hash` 和 `shared_test_hash`。在填入稿件原有表格前，先确认所有方法共享同一份留出样本和金标。采用公开重建队列时，使用其新样本量与同队列对照结果。
+两条正式结果的全部仓库都应满足 `evaluated == test_total`，并互相匹配每仓的 `test_hash` 和 `train_hash`。引用稿件结果时同时记录数据核验报告的 `phase_manifest_hash` 和 `shared_test_hash`。在填入稿件原有表格前，先确认所有方法共享同一份留出样本和金标。使用不同负例的运行保存至独立输出目录，并与同一重采样队列的结果比较。

@@ -13,6 +13,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+from haireder.data.link_catalog import LINK_TYPE_MAPPING
+
 DEFAULT_SOURCE_ZIP = ROOT / "data/raw/public_jira/2025-06-23 ThePublicJiraDataset.zip"
 DEFAULT_OUTPUT_JSON = ROOT / "data/interim/public_jira/requirement_pairs_dependencies.json"
 ARCHIVE_IN_ZIP = "ThePublicJiraDataset/3. DataDump/mongodump-JiraReposAnon.archive"
@@ -36,38 +39,6 @@ REQUIREMENT_TYPES = {
     "Mojang": set(),
 }
 
-LINK_TYPE_MAPPING = {
-    "Backports": "Backport", "Blocked": "Block", "Blocker": "Block", "Blocks": "Block",
-    "Causality": "Cause", "Cause": "Cause", "Caused": "Cause", "Problem/Incident": "Cause",
-    "Child-Issue": "Parent-Child", "Parent Feature": "Parent-Child", "Parent/Child": "Parent-Child",
-    "multi-level hierarchy [GANTT]": "Parent-Child", "Parent-Relation": "Parent-Child",
-    "Cloners": "Clone", "Cloners (old)": "Clone",
-    "Collection": "Incorporate", "Container": "Incorporate", "Contains(WBSGantt)": "Incorporate",
-    "Incorporate": "Incorporate", "Incorporates": "Incorporate", "Part": "Incorporate",
-    "PartOf": "Incorporate", "Superset": "Incorporate",
-    "Completes": "Fix", "Fixes": "Fix", "Resolve": "Fix",
-    "Depend": "Depend", "Dependency": "Depend", "Dependent": "Depend", "Depends": "Depend",
-    "Gantt Dependency": "Depend", "dependent": "Depend",
-    "Derived": "Derive", "Detail": "Detail",
-    "Duplicate": "Duplicate", "Epic": "Epic", "Epic-Relation": "Epic",
-    "Follows": "Follow", "Sequence": "Follow",
-    "Implement": "Implement", "Implements": "Implement",
-    "Issue split": "Split", "Split": "Split", "Work Breakdown": "Split",
-    "Preceded By": "Precede",
-    "Reference": "Relate", "Relate": "Relate", "Related": "Relate", "Relates": "Relate",
-    "Relationship": "Relate", "Regression": "Breaks", "Replacement": "Replace", "Required": "Require",
-    "Supercedes": "Supercede", "Supersede": "Supercede", "Supersession": "Supercede",
-    "Test": "Test", "Tested": "Test", "Trigger": "Trigger", "Subtask": "Subtask",
-    "Bonfire Testing": "Bonfire Testing", "Bonfire testing": "Bonfire Testing",
-    "Git Code Review": "Bonfire Testing", "Testing": "Bonfire Testing",
-    "Documentation": "Documented", "Documented": "Documented",
-    "Finish-to-Finish link (WBSGantt)": "finish-finish",
-    "Gantt End to End": "finish-finish", "Gantt: finish-finish": "finish-finish",
-    "finish-finish [GANTT]": "finish-finish",
-    "Gantt End to Start": "finish-start", "Gantt: finish-start": "finish-start",
-    "finish-start [GANTT]": "finish-start",
-    "Gantt Start to Start": "start-start", "Gantt: start-finish": "start-finish",
-}
 DEPENDENCIES = {
     "Block", "Depend", "Require", "Cause", "Parent-Child", "Epic",
     "Incorporate", "Split", "Derive", "Precede", "Fix", "Implement",

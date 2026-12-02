@@ -548,6 +548,8 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_OUTPUT_ENRICHED_PAIRS,
     )
     parser.add_argument("--summary-out", type=Path, default=DEFAULT_SUMMARY_OUT)
+    parser.add_argument("--pairs-only", action="store_true",
+                        help="Write the cleaned requirements and links without enriched exports")
     return parser.parse_args()
 
 
@@ -597,21 +599,22 @@ def main() -> int:
     log(f"Writing clean main JSON: {args.output_json}")
     write_clean_main_json(payload, clean_requirements, clean_pairs, args.output_json, summary)
 
-    log(f"Writing clean enriched requirements: {args.output_enriched_requirements}")
-    text_index, enriched_req_stats = write_clean_enriched_requirements(
-        args.enriched_requirements,
-        args.output_enriched_requirements,
-        clean_lookup,
-    )
-    summary.update(enriched_req_stats)
+    if not args.pairs_only:
+        log(f"Writing clean enriched requirements: {args.output_enriched_requirements}")
+        text_index, enriched_req_stats = write_clean_enriched_requirements(
+            args.enriched_requirements,
+            args.output_enriched_requirements,
+            clean_lookup,
+        )
+        summary.update(enriched_req_stats)
 
-    log(f"Writing clean enriched pairs: {args.output_enriched_pairs}")
-    enriched_pair_stats = write_clean_enriched_pairs(
-        clean_pairs,
-        text_index,
-        args.output_enriched_pairs,
-    )
-    summary.update(enriched_pair_stats)
+        log(f"Writing clean enriched pairs: {args.output_enriched_pairs}")
+        enriched_pair_stats = write_clean_enriched_pairs(
+            clean_pairs,
+            text_index,
+            args.output_enriched_pairs,
+        )
+        summary.update(enriched_pair_stats)
 
     summary["statistics"] = build_statistics(clean_requirements, clean_pairs)
 

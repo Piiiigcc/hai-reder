@@ -1,0 +1,59 @@
+{
+  "identity_hashes": {
+    "online": {
+      "negative": "737360c6b507f2ee493b46ed42acd096d16be7360c498466c8e14a694d931560",
+      "positive": "6d89b108f1e73f29ffb59922b283f110eb2ef3e1363f9958d7c30e40d0bc03e0"
+    },
+    "test": {
+      "negative": "436bfb732fee0dd5f699113775f71de1227dc853d291306895ee69b6c2a8dcbd",
+      "positive": "0122c1be238b0ac55cc92e7ecaf16fb205543a003718279a09ede26fd0da84b5"
+    },
+    "train": {
+      "negative": "3c44e62e2ae41ade5c2a9aaaf4612ad4c72dbbbec6d176c1a9c0c6aa1f4e315c",
+      "positive": "b65bc4f8313492eb45c1305aad6108e6fd761f4135ed1788c3674a3a13c3d1f8"
+    },
+    "validation": {
+      "negative": "a8d7a8797ec1f08ee906d3265f6f1c8a2604affafc5088358bd391a7c1a963b7",
+      "positive": "00642f7f148d0cac1e9265f460a60ae8eecd85ce181c6dc058b5fa08ae22e188"
+    }
+  },
+  "repository_split_counts": {
+    "Apache": {
+      "online": 11032,
+      "test": 2216,
+      "train": 1324,
+      "validation": 432
+    },
+    "Hyperledger": {
+      "online": 1628,
+      "test": 104,
+      "train": 124,
+      "validation": 28
+    },
+    "MongoDB": {
+      "online": 6588,
+      "test": 1064,
+      "train": 644,
+      "validation": 224
+    },
+    "Qt": {
+      "online": 1308,
+      "test": 392,
+      "train": 108,
+      "validation": 28
+    },
+    "Sonatype": {
+      "online": 104,
+      "test": 40,
+      "train": 8,
+      "validation": 0
+    },
+    "Spring": {
+      "online": 1152,
+      "test": 52,
+      "train": 204,
+      "validation": 68
+    }
+  },
+  "sbert_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+}

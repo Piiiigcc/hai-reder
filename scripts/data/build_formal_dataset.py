@@ -136,9 +136,15 @@ def main() -> int:
         "--positive-counts-only", action="store_true",
         help="Count formal positives and projected 1:1 split sizes without mining or writing splits",
     )
+    parser.add_argument("--frozen-table1-pairs", type=Path,
+                        help="Private historical formal_pairs.jsonl for exact negative reuse")
+    parser.add_argument("--allow-resampled-table1-negatives", action="store_true",
+                        help="Allow new negative IDs while enforcing Table 1 positives and counts")
     args = parser.parse_args()
-    if args.positive_counts_only and args.mode != "formal":
-        parser.error("--positive-counts-only requires formal mode")
+    if args.mode != "formal" and (
+        args.positive_counts_only or args.frozen_table1_pairs or args.allow_resampled_table1_negatives
+    ):
+        parser.error("Table 1 and positive-count options require formal mode")
     args.dataset_config = args.dataset_config or ("configs/dataset/formal_6repos.yaml" if args.mode == "formal" else "configs/dataset/minimal_local.yaml")
 
     config_path = PROJECT_ROOT / args.dataset_config
@@ -160,6 +166,8 @@ def main() -> int:
             PROJECT_ROOT / args.taxonomy, args.negative_backend,
             shared_test_dir=PROJECT_ROOT / args.shared_test_dir if args.shared_test_dir else None,
             positive_counts_only=args.positive_counts_only,
+            frozen_table1_pairs=args.frozen_table1_pairs,
+            allow_resampled_table1_negatives=args.allow_resampled_table1_negatives,
         )
         if args.positive_counts_only:
             print(json.dumps(report, indent=2))

@@ -1539,7 +1539,7 @@ def test_snapshot_cohort_preserves_repository_specific_types_and_excludes_untype
     from haireder.taxonomy import load_taxonomy
     from haireder.utils.io import write_jsonl
 
-    config_path = ROOT / "configs/dataset/formal_6repos.yaml"
+    config_path = ROOT / "configs/dataset/formal_6repos_archive_wide.yaml"
     config = load_yaml(config_path)
     config["target_repositories"] = ["Apache", "Qt"]
     config["raw_sources"] = {

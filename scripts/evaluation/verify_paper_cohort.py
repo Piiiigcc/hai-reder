@@ -10,8 +10,9 @@ import random
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
-from haireder.data.formal import file_hash
-from haireder.taxonomy import NO_LINK
+from haireder.data.formal import file_hash, final_labels_for_manifest
+from haireder.data.table1 import verify_table1_reference
+from haireder.taxonomy import NO_LINK, load_taxonomy
 from haireder.utils.config import load_yaml
 from haireder.utils.io import read_jsonl, write_json, write_text
 
@@ -27,6 +28,10 @@ def verify(directory, random_dir=None):
     for name, value in manifest["artifacts"].items():
         assert file_hash(directory / name) == value, name
     rows = read_jsonl(directory / "formal_pairs.jsonl")
+    table1 = manifest.get("cohort_profile") == "table1"
+    final_labels = final_labels_for_manifest(manifest)
+    if table1:
+        broad_taxonomy = load_taxonomy()
     random_rows = read_jsonl(random_dir / "formal_pairs.jsonl") if random_dir else []
     if random_dir:
         random_manifest = json.loads((random_dir / "formal_manifest.json").read_text())
@@ -49,6 +54,10 @@ def verify(directory, random_dir=None):
             if (repo, source) not in all_endpoints:
                 continue
             issues[repo, source] = r
+            if table1:
+                recorded[repo, source].update(r["recorded_targets"])
+                known.update((repo, source, target) for target in r["recorded_targets"])
+                continue
             for link in r["recorded_links"]:
                 target, label = link["target"], link["label"]
                 recorded[repo, source].add(target)
@@ -65,6 +74,25 @@ def verify(directory, random_dir=None):
                     )
                 edge_labels[repo, left, right].add(label)
     assert set(issues) == all_endpoints
+    if table1:
+        source = ROOT / manifest["processed_pairs_json"]
+        with source.open(encoding="utf-8") as handle:
+            for edge in json.load(handle)["dependency_pairs"]:
+                repo, left, right = (
+                    edge["source_source"],
+                    edge["source_issue_key"],
+                    edge["target_issue_key"],
+                )
+                if (
+                    edge["target_source"] != repo
+                    or (repo, left) not in all_endpoints
+                    or (repo, right) not in all_endpoints
+                ):
+                    continue
+                known.add((repo, left, right))
+                fine = edge["dependency_type"]
+                if broad_taxonomy.map_normalized_type(fine) is not None:
+                    edge_labels[repo, left, right].add(fine)
     vocabularies = manifest["repository_label_definitions"]
     grouped = defaultdict(Counter)
     by_split = defaultdict(Counter)
@@ -133,9 +161,15 @@ def verify(directory, random_dir=None):
                     == "current_and_prior_repository_requirements"
                 )
         else:
-            assert raw_link and (
-                edge_labels[repo, a, b] & vocabularies[repo].keys()
-            ) == {r["label"]}
+            labels = edge_labels[repo, a, b]
+            if table1:
+                assert raw_link and labels
+                assert sorted(labels) == r["dependency_types"]
+                assert min(labels) == r["label"] == r["dependency_type"]
+                broad = {broad_taxonomy.map_normalized_type(label) for label in labels}
+                assert broad == {final_labels[r["label"]]}
+            else:
+                assert raw_link and (labels & vocabularies[repo].keys()) == {r["label"]}
             independent_positive.add(unordered)
         grouped[repo, r["window"]][r["label"]] += 1
         by_repo[repo][r["label"]] += 1
@@ -170,7 +204,7 @@ def verify(directory, random_dir=None):
                     and b not in recorded[r["repo"], a]
                     and a not in recorded[r["repo"], b]
                 )
-    return dict(
+    report = dict(
         pairs=len(rows),
         unique_ids=len(rows),
         unique_endpoints=len(cohort),
@@ -192,6 +226,21 @@ def verify(directory, random_dir=None):
         sbert_revision=manifest.get("sbert_revision"),
         phase_manifest_hash=file_hash(directory / "formal_manifest.json"),
     )
+
+    if table1:
+        table1_manifest = manifest["table1_reference"]
+        reference_path = ROOT / table1_manifest["reference"]
+        reference = json.loads(reference_path.read_text(encoding="utf-8"))
+        counts, fingerprints, matches = verify_table1_reference(rows, reference)
+        assert counts == table1_manifest["repository_split_counts"]
+        assert fingerprints == table1_manifest["identity_hashes"]
+        assert matches == table1_manifest["matches"]
+        assert all(group["positive"] for group in matches.values())
+        assert table1_manifest["matches_frozen_samples"] == all(
+            all(group.values()) for group in matches.values()
+        )
+        report["table1_reference"] = table1_manifest
+    return report
 
 
 def similarity_probe(directory, sample_size, seed=42):
