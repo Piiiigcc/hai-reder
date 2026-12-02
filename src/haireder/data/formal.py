@@ -53,7 +53,7 @@ def final_labels_for_manifest(manifest):
 
 def build_formal(
     config, taxonomy, root, output, config_path, taxonomy_path, backend=None,
-    *, shared_test_dir=None,
+    *, shared_test_dir=None, positive_counts_only=False,
 ):
     cfg = config["formal_run"]
     repos = config["target_repositories"]
@@ -238,6 +238,20 @@ def build_formal(
     for window, rows in by_window.items():
         for row in stratified_sample_positive(rows, cap // 2, rng) if cap else rows:
             selected[row["repo"], window].append(row)
+    if positive_counts_only:
+        counts = {
+            repo: dict.fromkeys(("train", "validation", "online", "test"), 0)
+            for repo in repos
+        }
+        for (repo, _), rows in selected.items():
+            counts[repo][rows[0]["split"]] += len(rows)
+        return {
+            "positive_counts": counts,
+            "projected_balanced_counts": {
+                repo: {split: 2 * n for split, n in splits.items()}
+                for repo, splits in counts.items()
+            },
+        }
     result = []
     for repo in repos:
         issues = []

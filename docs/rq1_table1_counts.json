@@ -1,0 +1,8 @@
+{
+  "Apache": {"train": 1324, "validation": 432, "online": 11032, "test": 2216},
+  "Hyperledger": {"train": 124, "validation": 28, "online": 1628, "test": 104},
+  "Qt": {"train": 108, "validation": 28, "online": 1308, "test": 392},
+  "MongoDB": {"train": 644, "validation": 224, "online": 6588, "test": 1064},
+  "Spring": {"train": 204, "validation": 68, "online": 1152, "test": 52},
+  "Sonatype": {"train": 8, "validation": 0, "online": 104, "test": 40}
+}

@@ -101,14 +101,24 @@ def aggregate_final_category_metrics(repositories, rows):
     return dict(result, pooled=final_category_metrics(rows))
 
 
-def fit_bundle(rows, *, step=0.1, n_bins=10, include_agreement=True):
+def fit_bundle(
+    rows, *, step=0.1, n_bins=10, include_agreement=True, repository_labels=None
+):
     if not rows or any(r["split"] != "validation" or r["window"] != "W4" for r in rows):
         raise ValueError("Calibration requires W4 validation predictions")
     for row in rows:
+        labels = (
+            active_labels()
+            if repository_labels is None
+            else repository_labels.get(row.get("repo"), ())
+        )
         if (
-            row["gold_label"] not in active_labels()
-            or row["predicted_label"] not in active_labels()
-            or any(not 0 <= row[k] <= 1 for k in ("s1", "s2", "s3"))
+            row["gold_label"] not in labels
+            or row["predicted_label"] not in labels
+            or any(
+                type(row.get(signal)) not in (int, float) or not 0 <= row[signal] <= 1
+                for signal in ("s1", "s2", "s3")
+            )
         ):
             raise ValueError("Invalid W4 labels or signals")
     search = search_confidence_weights(
@@ -162,10 +172,13 @@ def calibrate(row, bundle, low, high):
     )
 
 
-def evaluation(rows):
-    result = compute_metrics(rows, compute_ece=True)
+def evaluation(rows, *, labels=None):
+    result = compute_metrics(rows, compute_ece=True, labels=labels)
     if not rows:
-        return dict(result, aurc=None)
+        return dict(result, aurc=None, brier=None)
+    result["brier"] = sum(
+        (r["confidence"] - (r["predicted_label"] == r["gold_label"])) ** 2 for r in rows
+    ) / len(rows)
     count = errors = 0
     area = 0.0
     for _, group in groupby(
@@ -189,12 +202,16 @@ def evaluation(rows):
     ]
     result["regions"] = {
         name: compute_metrics(
-            [r for r in rows if r.get("confidence_region") == name], compute_ece=True
+            [r for r in rows if r.get("confidence_region") == name],
+            compute_ece=True,
+            labels=labels,
         )
         for name in ("low", "medium", "high")
     }
     result["by_window"] = {
-        w: compute_metrics([r for r in rows if r["window"] == w], compute_ece=True)
+        w: compute_metrics(
+            [r for r in rows if r["window"] == w], compute_ece=True, labels=labels
+        )
         for w in sorted({r["window"] for r in rows})
     }
     return result
@@ -202,7 +219,15 @@ def evaluation(rows):
 
 def aggregate_repository_evaluations(repositories):
     """Average repository metrics equally, retaining per-type detail for each repository."""
-    metrics = ("macro_f1", "macro_precision", "macro_recall", "accuracy", "ece", "aurc")
+    metrics = (
+        "macro_f1",
+        "macro_precision",
+        "macro_recall",
+        "accuracy",
+        "ece",
+        "aurc",
+        "brier",
+    )
     result = {}
     for metric in metrics:
         values = [

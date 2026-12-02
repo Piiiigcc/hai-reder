@@ -1,0 +1,9 @@
+# Install a CUDA-enabled PyTorch wheel first on a GPU machine.
+torch>=2.7.1
+transformers==5.9.0
+sentence-transformers==5.5.1
+scikit-learn==1.8.0
+PyYAML==6.0.3
+pymongo>=4,<5
+jsonschema>=4,<5
+pytest==9.0.3

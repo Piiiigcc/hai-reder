@@ -56,6 +56,7 @@ def plans(suite, low=0.4, high=0.8, period=4):
 
     def entry(variant, l, h, k):
         name = f"{variant}_low{l:g}_high{h:g}_k{k}"
+        triage = variant not in {"static", "online_static"}
         return dict(
             name=name,
             variant=variant,
@@ -63,8 +64,8 @@ def plans(suite, low=0.4, high=0.8, period=4):
             high=h,
             period=k,
             single=variant == "single",
-            dynamic=variant != "static",
-            triage=variant != "static",
+            dynamic=triage,
+            triage=triage,
             rag_updates=variant not in {"static", "online_static", "lora_only"},
             lora_refresh=variant not in {"static", "online_static", "rag_only"},
             augmentation=variant != "no_augmentation",
@@ -182,7 +183,7 @@ def score(predictor, rows, pool, cfg, bundle, plan, *, labels=False, final_label
     return results
 
 
-def repository_splits(manifest, splits, *, require_validation=False):
+def repository_splits(manifest, splits):
     definitions = manifest.get("repository_label_definitions")
     if not definitions or set(definitions) != set(manifest["repositories"]):
         raise ValueError(
@@ -193,10 +194,7 @@ def repository_splits(manifest, splits, *, require_validation=False):
             stage: [row for row in rows if row["repo"] == repo]
             for stage, rows in splits.items()
         }
-        required = (
-            ("train", "validation", "test") if require_validation else ("train", "test")
-        )
-        if any(not parts[split] for split in required):
+        if any(not parts[split] for split in ("train", "test")):
             raise ValueError(f"{repo} has an empty required chronological split")
         yield repo, repository_taxonomy(definitions[repo]), parts
 
@@ -213,10 +211,10 @@ def execute(
     with_baselines=True,
     device="cpu",
 ):
-    """Run the same experiment independently in each repository and verify the aggregate."""
+    """Select repository adapters, calibrate on pooled W4 and evaluate each repository."""
     directory = Path(directory).resolve()
     manifest, splits = dataset_files(dataset_dir)
-    repositories = list(repository_splits(manifest, splits, require_validation=True))
+    repositories = list(repository_splits(manifest, splits))
     final_labels = final_labels_for_manifest(manifest)
     with run_lock(directory):
         identity = fingerprint(
@@ -246,27 +244,82 @@ def execute(
                 fine_to_broad=final_labels,
             ),
         )
-        children = {}
+        children = {
+            repo: directory / "repositories" / quote(repo, safe="")
+            for repo, _, _ in repositories
+        }
+
+        def run_repository(repo, taxonomy, parts, **kwargs):
+            with use_taxonomy(taxonomy):
+                return _execute_repository(
+                    plan,
+                    children[repo],
+                    manifest,
+                    parts,
+                    config,
+                    model_config,
+                    repository=repo,
+                    final_labels=final_labels,
+                    from_stage=from_stage,
+                    with_baselines=with_baselines,
+                    device=device,
+                    initial_cache=directory.parent / ".initial_models",
+                    **kwargs,
+                )
+
+        shared_calibration = None
+        if plan["triage"]:
+            if (
+                from_stage in {"online_learning", "final_evaluation", "baselines"}
+                and "calibration" not in stages.state["stages"]
+            ):
+                raise ValueError(
+                    f"--from-stage {from_stage} requires a verified pooled calibration checkpoint"
+                )
+            selections = {
+                repo: run_repository(repo, taxonomy, parts, prepare_only=True)
+                for repo, taxonomy, parts in repositories
+            }
+            calibration_path = directory / "calibration.json"
+
+            def calibrate_w4():
+                by_repo = {
+                    repo: read_jsonl(dest / "w4_predictions.jsonl")
+                    for repo, dest in children.items()
+                }
+                search = config["confidence"]["weight_search"]
+                bundle = fit_bundle(
+                    [row for rows in by_repo.values() for row in rows],
+                    step=search["step"],
+                    n_bins=search["n_bins"],
+                    include_agreement=not plan["single"],
+                    repository_labels=manifest["repository_label_definitions"],
+                )
+                return [
+                    write_json(
+                        calibration_path,
+                        dict(
+                            bundle,
+                            scope="pooled_W4",
+                            counts={repo: len(rows) for repo, rows in by_repo.items()},
+                        ),
+                    )
+                ]
+
+            calibration_commit = stages.run(
+                "calibration", "calibration", selections, calibrate_w4
+            )
+            shared_calibration = (
+                calibration_commit,
+                json.loads(calibration_path.read_text()),
+            )
+
         pending = []
         for repo, taxonomy, parts in repositories:
-            dest = directory / "repositories" / quote(repo, safe="")
-            children[repo] = dest
             try:
-                with use_taxonomy(taxonomy):
-                    _execute_repository(
-                        plan,
-                        dest,
-                        manifest,
-                        parts,
-                        config,
-                        model_config,
-                        repository=repo,
-                        final_labels=final_labels,
-                        from_stage=from_stage,
-                        with_baselines=with_baselines,
-                        device=device,
-                        initial_cache=directory.parent / ".initial_models",
-                    )
+                run_repository(
+                    repo, taxonomy, parts, shared_calibration=shared_calibration
+                )
             except PendingReviews as exc:
                 pending.append(exc)
         if pending:
@@ -293,7 +346,32 @@ def execute(
                 for dest in children.values()
                 for row in read_jsonl(dest / "test_predictions.jsonl")
             ]
+            held_out["pooled"] = evaluation(rows, labels=sorted(final_labels))
+            confidence = {}
+            if shared_calibration is not None:
+                raw = evaluation(
+                    [dict(row, confidence=row["raw_confidence"]) for row in rows],
+                    labels=sorted(final_labels),
+                )
+                scores = ("ece", "brier", "aurc")
+                confidence = {
+                    "raw": {key: raw[key] for key in scores},
+                    "calibrated": {
+                        key: held_out["pooled"][key] for key in (*scores, "regions")
+                    },
+                }
             gold = {r["pair_id"]: r["label"] for r in splits["online"]}
+            online_final = {
+                f"W{i}": [
+                    {
+                        "final_label": row["final_label"],
+                        "final_gold_label": final_labels[gold[row["pair_id"]]],
+                    }
+                    for dest in children.values()
+                    for row in read_jsonl(dest / f"W{i}/predictions.jsonl")
+                ]
+                for i in FORMAL_WINDOWS["online"]
+            }
             accepted = [
                 row
                 for dest in children.values()
@@ -341,7 +419,7 @@ def execute(
                 "human_review/batch.json",
                 "human_review/items.jsonl",
             )
-            immutable_rq3 = [
+            augmentation_artifacts = [
                 path
                 for dest in children.values()
                 for name in augmentation_inputs
@@ -361,6 +439,26 @@ def execute(
                             rows,
                         ),
                         online=online,
+                        online_final_categories=dict(
+                            pooled=final_category_metrics(
+                                [row for rows in online_final.values() for row in rows]
+                            ),
+                            by_window={
+                                f"W{i}": final_category_metrics(online_final[f"W{i}"])
+                                for i in range(5, 29)
+                            },
+                            by_phase={
+                                f"W{i}–W{i + 3}": final_category_metrics(
+                                    [
+                                        row
+                                        for sprint in range(i, i + 4)
+                                        for row in online_final[f"W{sprint}"]
+                                    ]
+                                )
+                                for i in range(5, 29, 4)
+                            },
+                        ),
+                        confidence=confidence,
                         phases=phases,
                         online_overall=aggregate_repository_evaluations(
                             {
@@ -403,7 +501,8 @@ def execute(
                 ),
                 *(dest / "summary.json" for dest in children.values()),
                 *(dest / "test_predictions.jsonl" for dest in children.values()),
-                *immutable_rq3,
+                *augmentation_artifacts,
+                *([calibration_path] if shared_calibration is not None else []),
             ]
 
         stages.run("final_evaluation", "final_evaluation", dependencies, final)
@@ -431,8 +530,7 @@ def execute(
                                         (source / "metrics.json").read_text()
                                     )
                                     for repo, source in sources.items()
-                                },
-                                rows,
+                                }
                             ),
                         ),
                         write_json(
@@ -443,6 +541,7 @@ def execute(
                                 )
                                 for repo, source in sources.items()
                             },
+                            rows,
                         ),
                     ]
 
@@ -484,6 +583,8 @@ def _execute_repository(
     from_stage=None,
     with_baselines=True,
     device="cpu",
+    prepare_only=False,
+    shared_calibration=None,
 ):
     directory = Path(directory).resolve()
     with run_lock(directory):
@@ -629,7 +730,8 @@ def _execute_repository(
 
         initial, commit = training_stage("initial", train, None, identity, True)
         candidates = {"initial": initial}
-        for epochs in config["training"].get("selection_epochs", []):
+        selection_epochs = config["training"].get("selection_epochs", []) if val else ()
+        for epochs in selection_epochs:
             if epochs == model_config["training"]["epochs"]:
                 continue
             name = f"initial_epochs_{epochs:g}"
@@ -687,12 +789,17 @@ def _execute_repository(
                 quota_label_counts=Counter(r["label"] for r in train),
             )[0]
 
-        def calibration():
+        def select_model():
             ranked = []
             for name, adapters in candidates.items():
                 evidence = initial_pool(adapters)
-                rows = score_repository(predictor(adapters), val, evidence, labels=True)
-                validate_predictions(val, rows)
+                rows = (
+                    score_repository(predictor(adapters), val, evidence, labels=True)
+                    if val
+                    else []
+                )
+                if val:
+                    validate_predictions(val, rows)
                 ranked.append((name, evaluation(rows)["macro_f1"], rows, evidence))
             selected, _, rows, evidence = max(ranked, key=lambda r: r[1])
             selected_adapters = candidates[selected]
@@ -702,45 +809,32 @@ def _execute_repository(
                 }
                 for name, path in selected_adapters.items()
             }
-            files = [
+            return [
                 write_jsonl(directory / "w4_predictions.jsonl", rows),
                 write_jsonl(directory / "initial_pool.jsonl", evidence),
                 write_json(
                     directory / "model_selection.json",
                     dict(
                         selected=selected,
-                        metric="W4_macro_f1",
+                        metric="W4_macro_f1" if val else "configured_epochs_no_W4_rows",
                         candidates={name: value for name, value, _, _ in ranked},
                         initial_weights_fingerprint=fingerprint(weights),
                     ),
                 ),
             ]
-            if plan["triage"]:
-                search = config["confidence"]["weight_search"]
-                files.append(
-                    write_json(
-                        directory / "calibration.json",
-                        fit_bundle(
-                            rows,
-                            step=search["step"],
-                            n_bins=search["n_bins"],
-                            include_agreement=not plan["single"],
-                        ),
-                    )
-                )
-            return files
 
-        commit = stages.run("calibration", "calibration", commit, calibration)
+        commit = stages.run("model_selection", "calibration", commit, select_model)
+        if prepare_only:
+            return commit
         model_selection = json.loads((directory / "model_selection.json").read_text())
         active = candidates[model_selection["selected"]]
         fixed_pool = read_jsonl(directory / "initial_pool.jsonl")
         pool = fixed_pool
         prev_counts = Counter(r["label"] for r in train)
-        bundle = (
-            json.loads((directory / "calibration.json").read_text())
-            if plan["triage"]
-            else None
-        )
+        bundle = None
+        if shared_calibration is not None:
+            calibration_commit, bundle = shared_calibration
+            commit = fingerprint([commit, calibration_commit])
 
         accepted_all = []
         new = []

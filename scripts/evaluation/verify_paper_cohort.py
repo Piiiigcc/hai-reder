@@ -69,6 +69,10 @@ def verify(directory, random_dir=None):
     grouped = defaultdict(Counter)
     by_split = defaultdict(Counter)
     by_repo = defaultdict(Counter)
+    repository_split_counts = {
+        repo: dict.fromkeys(("train", "validation", "online", "test"), 0)
+        for repo in manifest["repositories"]
+    }
     cross = {}
     historical_negative = Counter()
     independent_positive = set()
@@ -135,6 +139,7 @@ def verify(directory, random_dir=None):
             independent_positive.add(unordered)
         grouped[repo, r["window"]][r["label"]] += 1
         by_repo[repo][r["label"]] += 1
+        repository_split_counts[repo][r["split"]] += 1
         by_split[r["split"]][r["label"]] += 1
     for key, counts in grouped.items():
         assert counts[NO_LINK] * 2 == sum(counts.values()), key
@@ -177,6 +182,7 @@ def verify(directory, random_dir=None):
         historical_endpoint_negatives=dict(historical_negative),
         split_classes=dict(by_split),
         repo_classes=dict(by_repo),
+        repository_split_counts=repository_split_counts,
         label_availability=manifest["label_availability"],
         repository_reports=manifest["repository_reports"],
         raw_and_clean_link_violations=0,
@@ -279,10 +285,23 @@ if __name__ == "__main__":
     )
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--table", type=Path)
+    p.add_argument(
+        "--reference-counts",
+        type=Path,
+        help="Compare repository and split counts with a reference table and fail on differences",
+    )
     p.add_argument("--similarity-out", type=Path)
     p.add_argument("--similarity-sample", type=int, default=64)
     args = p.parse_args()
     report = verify(args.data, args.random_data)
+    if args.reference_counts:
+        reference = json.loads(args.reference_counts.read_text(encoding="utf-8"))
+        actual = report["repository_split_counts"]
+        report["reference_counts"] = {
+            "matches": actual == reference,
+            "expected": reference,
+            "actual": actual,
+        }
     write_json(args.out, report)
     if args.table:
         write_text(args.table, table(report))
@@ -291,3 +310,8 @@ if __name__ == "__main__":
             args.similarity_out, similarity_probe(args.data, args.similarity_sample)
         )
     print(json.dumps(report, ensure_ascii=False))
+    if args.reference_counts and not report["reference_counts"]["matches"]:
+        p.exit(
+            2,
+            "Repository/split counts differ from the reference. See the audit report.\n",
+        )

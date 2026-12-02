@@ -1,20 +1,13 @@
 #!/usr/bin/env python
-"""Build formal experiment dataset for HAI-ReDeR.
+"""Build repository-specific fine labels and chronological Jira splits.
 
-Generates train/validation/test splits across 6 repositories with 32 chronological
-time windows, covering all 6 dependency labels (None, General Relation, Duplication,
-Composition, Temporal/Causal, Workflow).
+Formal mode consumes the creation-time snapshot built by build_creation_text.py.
+It mines one SBERT hard negative per positive within each repository and sprint.
+Minimal mode retains the older reduced-data workflow.
 
-Usage (on server):
-    python scripts/data/build_formal_dataset.py --mode formal --dataset-config configs/dataset/formal_6repos.yaml
+Usage:
+    python scripts/data/build_formal_dataset.py --mode formal
     python scripts/data/build_formal_dataset.py --mode minimal --output-dir data/processed/splits/minimal_build
-
-Pipeline:
-    1. Load fixed requirement_pairs_dependencies.json (all 30 link types)
-    2. For each repository, build positive pairs via taxonomy mapping
-    3. Assign 32 chronological windows (2-week sprints)
-    4. Mine hard-negative pairs (None class) via SBERT similarity by default
-    5. Output per-split JSONL files matching the existing schema
 """
 
 from __future__ import annotations
@@ -139,7 +132,13 @@ def main() -> int:
     parser.add_argument("--output-dir", default="data/processed/splits")
     parser.add_argument("--negative-backend", choices=["sbert", "tfidf", "random"])
     parser.add_argument("--shared-test-dir", help="Canonical split directory for the random ablation")
+    parser.add_argument(
+        "--positive-counts-only", action="store_true",
+        help="Count formal positives and projected 1:1 split sizes without mining or writing splits",
+    )
     args = parser.parse_args()
+    if args.positive_counts_only and args.mode != "formal":
+        parser.error("--positive-counts-only requires formal mode")
     args.dataset_config = args.dataset_config or ("configs/dataset/formal_6repos.yaml" if args.mode == "formal" else "configs/dataset/minimal_local.yaml")
 
     config_path = PROJECT_ROOT / args.dataset_config
@@ -153,17 +152,20 @@ def main() -> int:
 
     taxonomy = load_taxonomy(args.taxonomy)
     output_dir = PROJECT_ROOT / args.output_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.mode == "formal":
         from haireder.data.formal import build_formal
-        build_formal(
+        report = build_formal(
             config, taxonomy, PROJECT_ROOT, output_dir, config_path,
             PROJECT_ROOT / args.taxonomy, args.negative_backend,
             shared_test_dir=PROJECT_ROOT / args.shared_test_dir if args.shared_test_dir else None,
+            positive_counts_only=args.positive_counts_only,
         )
+        if args.positive_counts_only:
+            print(json.dumps(report, indent=2))
         return 0
 
+    output_dir.mkdir(parents=True, exist_ok=True)
     minimal = config.get("minimal_run", {})
     window_strategy = minimal.get("window_strategy", "quantile_by_pair_count")
     start_date = minimal.get("start_date")

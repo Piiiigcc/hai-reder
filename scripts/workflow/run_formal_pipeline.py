@@ -193,10 +193,12 @@ def aggregate(root, plan, *, require_baselines=False):
             result = json.loads((directory / "summary.json").read_text())
             if result["plan"] != case:
                 raise ValueError(f"Final evaluation plan mismatch in {directory}")
+            classification = result.get("held_out_final_categories", result["held_out"])
+            fine = result["held_out"].get("pooled", result["held_out"])
             row.update(
-                macro_f1=result["held_out"]["macro_f1"],
-                ece=result["held_out"].get("ece"),
-                aurc=result["held_out"]["aurc"],
+                macro_f1=classification.get("pooled", classification)["macro_f1"],
+                ece=fine.get("ece"),
+                aurc=fine.get("aurc"),
                 review_count=result["workload"]["total_review_count"],
                 cohort=result["cohort"],
                 elapsed_compute_seconds=result.get(
@@ -339,11 +341,11 @@ def aggregate(root, plan, *, require_baselines=False):
                 },
             )
         report["rq2_ablations"] = {
-            v: evidence[v]["held_out"]
+            v: evidence[v].get("held_out_final_categories", evidence[v]["held_out"])
             for v in ("full", "no_augmentation", "single", "static")
             if v in evidence
         }
-        report["rq3_augmentation"] = full["augmentation_quality"]
+        report["rq2_augmentation_audit"] = full["augmentation_quality"]
         control = evidence.get("no_augmentation")
         if control:
             if full["cohort"] != control["cohort"]:
@@ -352,7 +354,7 @@ def aggregate(root, plan, *, require_baselines=False):
                 )
             for repo, metrics in full["held_out"].get("by_repository", {}).items():
                 baseline = control["held_out"]["by_repository"][repo]["per_class"]
-                report["rq3_augmentation"][repo]["per_type_f1_delta"] = {
+                report["rq2_augmentation_audit"][repo]["per_type_f1_delta"] = {
                     label: (
                         stats["f1"] - baseline[label]["f1"]
                         if stats["f1"] is not None and baseline[label]["f1"] is not None
@@ -360,13 +362,15 @@ def aggregate(root, plan, *, require_baselines=False):
                     )
                     for label, stats in metrics["per_class"].items()
                 }
-        report["rq4_phases"] = full.get("phases", {})
+        online_metrics = full.get("online_final_categories", {})
+        report["rq4_phases"] = online_metrics.get("by_phase", full.get("phases", {}))
         report["rq4_online_average"] = dict(
-            full.get("online_overall", {}), workload=full["workload"]
+            online_metrics.get("pooled", full.get("online_overall", {})),
+            workload=full["workload"],
         )
-        report["rq4_holdout_calibration"] = {
-            key: full["held_out"].get(key) for key in ("ece", "aurc")
-        }
+        report["rq3_confidence_guided_review"] = dict(
+            holdout=full.get("confidence", {}), online_workload=full["workload"]
+        )
         online_cases = [
             v
             for v in ("online_static", "rag_only", "lora_only", "full")
@@ -386,12 +390,27 @@ def aggregate(root, plan, *, require_baselines=False):
                 }
                 if first != other:
                     raise ValueError(
-                        f"RQ5 variants use different initial adapters: {variant}"
+                        f"RQ4 variants use different initial adapters: {variant}"
                     )
-            report["rq5_by_sprint"] = {
-                v: evidence[v].get("online", {})
-                for v in ("online_static", "rag_only", "lora_only", "full")
-                if v in evidence
+            report["rq4_by_sprint"] = {
+                v: evidence[v]
+                .get("online_final_categories", {})
+                .get("by_window", evidence[v].get("online", {}))
+                for v in online_cases
+            }
+            report["rq4_variants"] = {
+                v: dict(
+                    online=evidence[v]
+                    .get("online_final_categories", {})
+                    .get("pooled", evidence[v].get("online_overall", {})),
+                    phases=evidence[v]
+                    .get("online_final_categories", {})
+                    .get("by_phase", {}),
+                    holdout=evidence[v].get(
+                        "held_out_final_categories", evidence[v]["held_out"]
+                    ),
+                )
+                for v in online_cases
             }
     return dict(
         configurations=rows,
@@ -405,7 +424,7 @@ def aggregate(root, plan, *, require_baselines=False):
 def write_suite_summary(root, suite, cases, *, require_baselines):
     summary = aggregate(root, cases, require_baselines=require_baselines)
     write_json(root / f"{suite}_summary.json", summary)
-    series = summary["paper_results"].get("rq5_by_sprint")
+    series = summary["paper_results"].get("rq4_by_sprint")
     if series:
         out = io.StringIO()
         columns = [
@@ -415,8 +434,6 @@ def write_suite_summary(root, suite, cases, *, require_baselines):
             "macro_precision",
             "macro_recall",
             "accuracy",
-            "ece",
-            "aurc",
         ]
         writer = csv.DictWriter(out, fieldnames=columns)
         writer.writeheader()

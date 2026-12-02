@@ -721,6 +721,81 @@ def test_calibration_recomputes_raw_with_selected_w4_weights():
         calibrate(dict(rows[0], s3=float("nan")), bundle, 0.4, 0.8)
 
 
+def test_formal_runner_pools_w4_across_repositories_with_an_empty_w4(
+    tmp_path, monkeypatch
+):
+    from haireder.experiments import runner
+    from haireder.taxonomy import NO_LINK, active_labels
+    from haireder.utils.io import read_jsonl, write_json
+
+    labels = {"Apache": "Block", "Qt": "Duplicate", "Sonatype": "Relate"}
+    manifest = dict(
+        artifacts={"test": "fixture"},
+        negative_mining_backend="sbert",
+        repositories=list(labels),
+        repository_label_definitions={
+            repo: {label: label, NO_LINK: "Unlinked"} for repo, label in labels.items()
+        },
+    )
+
+    def pair(repo, split, window):
+        return dict(
+            item(f"{repo}-{window}"),
+            repo=repo,
+            split=split,
+            window=window,
+            label=labels[repo],
+        )
+
+    splits = dict(
+        train=[pair(repo, "train", "W1") for repo in labels],
+        validation=[pair(repo, "validation", "W4") for repo in ("Apache", "Qt")],
+        online=[],
+        test=[pair(repo, "test", "W29") for repo in labels],
+    )
+    monkeypatch.setattr(runner, "dataset_files", lambda _: (manifest, splits))
+    monkeypatch.setattr(runner, "implementation_hash", lambda: "fixture")
+    monkeypatch.setattr(runner, "ExampleIndex", lambda *args: None)
+
+    def fit(rows, destination, model, cfg, *, parents, single):
+        assert rows[0]["label"] in active_labels()
+        for role in ("proposer", "critic", "judge"):
+            write_json(destination / role / "metadata.json", {})
+
+    class Predictor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def infer(self, row, index):
+            label = NO_LINK if row["repo"] == "Qt" else labels[row["repo"]]
+            return dict(
+                row, predicted_label=label, s1=0.7, s2=0.7, s3=0.7, confidence=0.7
+            )
+
+    monkeypatch.setattr(runner, "train_roles", fit)
+    monkeypatch.setattr(runner, "RoleSystem", Predictor)
+    config = load_yaml("configs/experiments/formal_full_pipeline.yaml")
+    config["training"]["selection_epochs"] = [2, 3]
+    plan = plans("no_augmentation")[0]
+    output = tmp_path / "run"
+    runner.execute(
+        plan,
+        output,
+        tmp_path,
+        config,
+        {"training": {"epochs": 3}},
+        with_baselines=False,
+    )
+    bundle = json.loads((output / "calibration.json").read_text())
+    assert bundle["counts"] == {"Apache": 1, "Qt": 1, "Sonatype": 0}
+    assert bundle["scope"] == "pooled_W4" and bundle["n"] == 2
+    fallback = output / "repositories/Sonatype/model_selection.json"
+    assert json.loads(fallback.read_text())["metric"] == "configured_epochs_no_W4_rows"
+    test_predictions = read_jsonl(output / "test_predictions.jsonl")
+    assert len(test_predictions) == 3
+    assert [r["confidence"] for r in test_predictions] == pytest.approx([0.5] * 3)
+
+
 @pytest.mark.parametrize(
     "kind", ["empty", "duplicate", "foreign", "label", "side", "nan"]
 )
@@ -912,6 +987,7 @@ def test_chronological_entrypoint_refreshes_from_parent_and_resumes_final(
     )
     repository_dir = directory / "repositories/R"
     assert summary["held_out_final_categories"]["count"] == 8
+    assert summary["held_out_final_categories"]["pooled"]["count"] == 8
     exported = json.loads(
         (directory / "test_predictions.jsonl").read_text().splitlines()[0]
     )
@@ -960,13 +1036,14 @@ def test_chronological_entrypoint_refreshes_from_parent_and_resumes_final(
     spec.loader.exec_module(cli)
     report = cli.aggregate(root, online)
     assert report["completed"] == 4
-    assert set(report["paper_results"]["rq5_by_sprint"]) == {
+    assert set(report["paper_results"]["rq4_by_sprint"]) == {
         "online_static",
         "rag_only",
         "lora_only",
         "full",
     }
     completed = {r["variant"]: r for r in report["configurations"]}
+    assert completed["online_static"]["review_count"] == 0
     assert (
         completed["online_static"]["refresh_rounds"]
         == completed["rag_only"]["refresh_rounds"]
@@ -1252,7 +1329,7 @@ def test_formal_rescoring_accepts_unlabelled_inference_inputs():
         )
 
 
-def test_online_suite_is_factorial_with_common_feedback():
+def test_online_suite_is_factorial_with_static_reference():
     cases = plans("online_learning")
     assert {(p["rag_updates"], p["lora_refresh"]) for p in cases} == {
         (False, False),
@@ -1260,7 +1337,12 @@ def test_online_suite_is_factorial_with_common_feedback():
         (False, True),
         (True, True),
     }
-    assert all(p["triage"] and p["negatives"] == "sbert" for p in cases)
+    assert all(p["negatives"] == "sbert" for p in cases)
+    assert {p["variant"] for p in cases if p["triage"]} == {
+        "rag_only",
+        "lora_only",
+        "full",
+    }
 
 
 def test_simulated_feedback_audits_only_selected_candidates(tmp_path):
@@ -1525,9 +1607,24 @@ def test_snapshot_cohort_preserves_repository_specific_types_and_excludes_untype
                 )
     write_jsonl(tmp_path / "snapshot.jsonl", snapshots)
     output = tmp_path / "splits"
+    taxonomy = load_taxonomy(taxonomy_path)
+    counts = build_formal(
+        config,
+        taxonomy,
+        tmp_path,
+        output,
+        config_path,
+        taxonomy_path,
+        positive_counts_only=True,
+    )
+    assert counts["projected_balanced_counts"] == {
+        repo: dict.fromkeys(("train", "validation", "online", "test"), 2)
+        for repo in ("Apache", "Qt")
+    }
+    assert not output.exists()
     build_formal(
         config,
-        load_taxonomy(taxonomy_path),
+        taxonomy,
         tmp_path,
         output,
         config_path,
