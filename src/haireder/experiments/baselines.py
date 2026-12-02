@@ -2,7 +2,6 @@
 
 import json
 import math
-from tempfile import TemporaryDirectory
 from datetime import datetime
 from itertools import product
 from string import ascii_letters, ascii_uppercase, digits
@@ -12,7 +11,9 @@ from haireder.baselines.tfidf_logreg import TfidfLogRegBaseline
 from haireder.taxonomy import active_labels
 from haireder.utils.io import write_json, write_jsonl
 from haireder.utils.model_versions import revision_kwargs
+from .bert import train_and_predict
 from .evaluation import (
+    aggregate_final_category_metrics,
     aggregate_repository_evaluations,
     evaluation,
     final_category_metrics,
@@ -21,6 +22,10 @@ from .evaluation import (
     validate_predictions,
 )
 from .review import fingerprint
+
+
+def unordered_pair(row):
+    return row["repo"], *sorted((row["issue_i"]["id"], row["issue_j"]["id"]))
 
 
 def cumulative_supervision(initial, accepted, test):
@@ -70,17 +75,17 @@ def cumulative_supervision(initial, accepted, test):
             )
         rows.append(dict(r, label=r["accepted_label"]))
     keys = {r["pair_id"] for r in rows}
-    unordered = lambda r: (r["repo"], *sorted((r["issue_i"]["id"], r["issue_j"]["id"])))
     if (
         len(keys) != len(rows)
         or keys & {r["pair_id"] for r in test}
-        or {unordered(r) for r in rows} & {unordered(r) for r in test}
+        or {unordered_pair(r) for r in rows} & {unordered_pair(r) for r in test}
     ):
         raise ValueError("Duplicate supervision or held-out overlap")
     return rows
 
 
 PAPER_BASELINES = ("tfidf", "bert", "tldbert", "zero_shot")
+PAPER_BASELINE_BATCH_SIZE = 4
 BERT_BASE = "google-bert/bert-base-uncased"
 
 
@@ -101,79 +106,16 @@ def full_supervision(splits):
             rows.append(row)
     if len({r["pair_id"] for r in rows}) != len(rows):
         raise ValueError("Duplicate full-supervision candidates")
-    if {r["pair_id"] for r in rows} & {r["pair_id"] for r in splits["test"]}:
+    test = splits["test"]
+    if len({r["repo"] for r in [*rows, *test]}) != 1:
+        raise ValueError(
+            "Baseline supervision and evaluation require a single repository"
+        )
+    if {r["pair_id"] for r in rows} & {r["pair_id"] for r in test} or {
+        unordered_pair(r) for r in rows
+    } & {unordered_pair(r) for r in test}:
         raise ValueError("Held-out pair in baseline supervision")
     return rows
-
-
-def jira_pretraining_texts(training, test):
-    held_out = {r[side]["id"] for r in test for side in ("issue_i", "issue_j")}
-    texts = {}
-    for row in training:
-        for side in ("issue_i", "issue_j"):
-            issue = row[side]
-            if issue["id"] not in held_out and issue["text"].strip():
-                texts[issue["id"]] = issue["text"]
-    return sorted(texts.items())
-
-
-def pretrain_jira_bert(
-    training, test, model_name, directory, *, device, batch_size, seed=42
-):
-    """Reproduce further pretraining with masked language modeling on pre-test Jira text."""
-    import torch
-    from transformers import (
-        AutoModelForMaskedLM,
-        AutoTokenizer,
-        DataCollatorForLanguageModeling,
-        set_seed,
-    )
-
-    records = jira_pretraining_texts(training, test)
-    if not records:
-        raise ValueError(
-            "TLDBERT requires pre-test Jira text outside held-out endpoints"
-        )
-    set_seed(seed)
-    tokenizer = AutoTokenizer.from_pretrained(model_name, **revision_kwargs(model_name))
-    model = AutoModelForMaskedLM.from_pretrained(
-        model_name, **revision_kwargs(model_name)
-    ).to(device)
-    collator = DataCollatorForLanguageModeling(
-        tokenizer=tokenizer, mlm_probability=0.15
-    )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-5)
-    order = torch.randperm(len(records)).tolist()
-    steps = 0
-    model.train()
-    for start in range(0, len(order), batch_size):
-        data = [
-            tokenizer(records[i][1], truncation=True, max_length=256)
-            for i in order[start : start + batch_size]
-        ]
-        batch = {k: v.to(device) for k, v in collator(data).items()}
-        if not (batch["labels"] != -100).any():
-            continue
-        optimizer.zero_grad(set_to_none=True)
-        loss = model(**batch).loss
-        loss.backward()
-        optimizer.step()
-        steps += 1
-    if not steps:
-        raise RuntimeError("TLDBERT masked language modeling performed no optimization")
-    model.save_pretrained(directory)
-    tokenizer.save_pretrained(directory)
-    return dict(
-        method="jira_masked_language_modeling",
-        base_model=model_name,
-        **revision_kwargs(model_name),
-        issue_count=len(records),
-        corpus_hash=fingerprint(records),
-        optimizer_steps=steps,
-        epochs=1,
-        seed=seed,
-        source="unique W1–W28 Jira issue texts excluding held-out endpoints",
-    )
 
 
 def prediction(row, probabilities, name):
@@ -196,77 +138,6 @@ def prediction(row, probabilities, name):
         confidence=float(probabilities[idx]),
         probabilities=dict(zip(active_labels(), map(float, probabilities))),
         method=name,
-    )
-
-
-def bert_predictions(
-    training,
-    test,
-    model_name,
-    *,
-    epochs=3,
-    batch_size=8,
-    device="cpu",
-    max_length=256,
-    seed=42,
-):
-    import torch
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer, set_seed
-
-    set_seed(seed)
-    tokenizer = AutoTokenizer.from_pretrained(model_name, **revision_kwargs(model_name))
-    model = AutoModelForSequenceClassification.from_pretrained(
-        model_name,
-        **revision_kwargs(model_name),
-        num_labels=len(active_labels()),
-        id2label=dict(enumerate(active_labels())),
-        label2id={l: i for i, l in enumerate(active_labels())},
-    ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
-
-    def inputs(rows):
-        return tokenizer(
-            [r["issue_i"]["text"] for r in rows],
-            [r["issue_j"]["text"] for r in rows],
-            return_tensors="pt",
-            padding=True,
-            truncation="longest_first",
-            max_length=max_length,
-        ).to(device)
-
-    model.train()
-    generator = torch.Generator().manual_seed(seed)
-    history = []
-    for _ in range(epochs):
-        order = torch.randperm(len(training), generator=generator).tolist()
-        for i in range(0, len(order), batch_size):
-            batch = [training[j] for j in order[i : i + batch_size]]
-            labels = torch.tensor(
-                [active_labels().index(r["label"]) for r in batch], device=device
-            )
-            optimizer.zero_grad(set_to_none=True)
-            loss = model(**inputs(batch), labels=labels).loss
-            loss.backward()
-            optimizer.step()
-            history.append(loss.item())
-    model.eval()
-    results = []
-    with torch.inference_mode():
-        for i in range(0, len(test), batch_size):
-            batch = test[i : i + batch_size]
-            probs = torch.softmax(model(**inputs(batch)).logits, dim=1).cpu().tolist()
-            results.extend(
-                prediction(r, p, "bert_finetuned")
-                for r, p in zip(batch, probs, strict=True)
-            )
-    return results, dict(
-        model=model_name,
-        **revision_kwargs(model_name),
-        epochs=epochs,
-        steps=len(history),
-        initial_loss=history[0],
-        final_loss=history[-1],
-        seed=seed,
     )
 
 
@@ -352,16 +223,17 @@ def zero_predictions(test, model_name, *, device="cpu", model_config=None):
     )
 
 
-def aggregate_baseline_metrics(repositories):
+def aggregate_baseline_metrics(repositories, rows):
     result = aggregate_repository_evaluations(repositories)
     if repositories and all(
         "final_categories" in metrics for metrics in repositories.values()
     ):
-        result["final_categories"] = aggregate_repository_evaluations(
+        result["final_categories"] = aggregate_final_category_metrics(
             {
                 repo: metrics["final_categories"]
                 for repo, metrics in repositories.items()
-            }
+            },
+            rows,
         )
     return result
 
@@ -385,11 +257,13 @@ def run_baseline(
     model_cfg=None,
     bert_model=BERT_BASE,
     zero_model="Qwen/Qwen2.5-7B-Instruct",
-    epochs=3,
+    epochs=None,
     batch_size=8,
     test_total=None,
     gold_supervision=None,
     final_labels=None,
+    held_out=None,
+    manifest=None,
 ):
     test_total = len(test) if test_total is None else test_total
     if not 0 < len(test) <= test_total:
@@ -411,37 +285,36 @@ def run_baseline(
         detail = {
             "features_per_side": len(model.pipeline.named_steps["tfidf"].vocabulary_)
         }
-    elif method == "bert":
-        rows, detail = bert_predictions(
+    elif method in {"bert", "tldbert"}:
+        formal = gold_supervision is not None
+        if method == "tldbert" and not formal:
+            raise ValueError("TLDBERT requires full pre-test gold supervision")
+        held_out = test if held_out is None else held_out
+        if method == "tldbert" and (
+            len(held_out) != test_total
+            or len({r["pair_id"] for r in held_out}) != test_total
+            or not {r["pair_id"] for r in test} <= {r["pair_id"] for r in held_out}
+        ):
+            raise ValueError(
+                "TLDBERT requires the full held-out cohort for endpoint exclusion"
+            )
+        probabilities, detail = train_and_predict(
+            method,
             training,
             test,
+            held_out,
+            directory,
             bert_model,
-            device=device,
-            epochs=epochs,
+            epochs=(30 if formal else 3) if epochs is None else epochs,
             batch_size=batch_size,
+            device=device,
+            formal=formal,
+            manifest=manifest,
         )
-    elif method == "tldbert":
-        if gold_supervision is None:
-            raise ValueError("TLDBERT requires full pre-test gold supervision")
-        with TemporaryDirectory(prefix="tldbert-", dir=directory) as temporary:
-            receipt = pretrain_jira_bert(
-                training,
-                test,
-                bert_model,
-                temporary,
-                device=device,
-                batch_size=batch_size,
-            )
-            rows, detail = bert_predictions(
-                training,
-                test,
-                temporary,
-                device=device,
-                epochs=epochs,
-                batch_size=batch_size,
-            )
-        rows = [dict(r, method="tldbert_jira_adapted") for r in rows]
-        detail = dict(detail, model=bert_model, jira_pretraining=receipt)
+        name = "bert_finetuned" if method == "bert" else "tldbert_jira_adapted"
+        rows = [
+            prediction(row, p, name) for row, p in zip(test, probabilities, strict=True)
+        ]
     elif method == "zero_shot":
         rows, detail = zero_predictions(
             test, zero_model, device=device, model_config=model_cfg

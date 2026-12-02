@@ -96,6 +96,11 @@ def final_category_metrics(rows):
     )
 
 
+def aggregate_final_category_metrics(repositories, rows):
+    result = aggregate_repository_evaluations(repositories)
+    return dict(result, pooled=final_category_metrics(rows))
+
+
 def fit_bundle(rows, *, step=0.1, n_bins=10, include_agreement=True):
     if not rows or any(r["split"] != "validation" or r["window"] != "W4" for r in rows):
         raise ValueError("Calibration requires W4 validation predictions")

@@ -16,10 +16,16 @@ from haireder.taxonomy import LABELS, repository_taxonomy, use_taxonomy
 from haireder.utils.config import resolve_path
 from haireder.utils.io import read_jsonl, write_json, write_jsonl
 from .augmentation import generate_pairs
-from .baselines import PAPER_BASELINES, aggregate_baseline_metrics, full_supervision
+from .baselines import (
+    PAPER_BASELINES,
+    PAPER_BASELINE_BATCH_SIZE,
+    aggregate_baseline_metrics,
+    full_supervision,
+)
 from .review import PendingReviews
 from .evaluation import (
     INFERENCE_FIELDS,
+    aggregate_final_category_metrics,
     final_category_metrics,
     project_final_labels,
     aggregate_repository_evaluations,
@@ -176,7 +182,7 @@ def score(predictor, rows, pool, cfg, bundle, plan, *, labels=False, final_label
     return results
 
 
-def repository_splits(manifest, splits):
+def repository_splits(manifest, splits, *, require_validation=False):
     definitions = manifest.get("repository_label_definitions")
     if not definitions or set(definitions) != set(manifest["repositories"]):
         raise ValueError(
@@ -187,7 +193,10 @@ def repository_splits(manifest, splits):
             stage: [row for row in rows if row["repo"] == repo]
             for stage, rows in splits.items()
         }
-        if any(not parts[split] for split in ("train", "validation", "test")):
+        required = (
+            ("train", "validation", "test") if require_validation else ("train", "test")
+        )
+        if any(not parts[split] for split in required):
             raise ValueError(f"{repo} has an empty required chronological split")
         yield repo, repository_taxonomy(definitions[repo]), parts
 
@@ -207,7 +216,7 @@ def execute(
     """Run the same experiment independently in each repository and verify the aggregate."""
     directory = Path(directory).resolve()
     manifest, splits = dataset_files(dataset_dir)
-    repositories = list(repository_splits(manifest, splits))
+    repositories = list(repository_splits(manifest, splits, require_validation=True))
     final_labels = final_labels_for_manifest(manifest)
     with run_lock(directory):
         identity = fingerprint(
@@ -344,11 +353,12 @@ def execute(
                     directory / "summary.json",
                     dict(
                         held_out=held_out,
-                        held_out_final_categories=aggregate_repository_evaluations(
+                        held_out_final_categories=aggregate_final_category_metrics(
                             {
                                 repo: result["held_out_final_categories"]
                                 for repo, result in summaries.items()
-                            }
+                            },
+                            rows,
                         ),
                         online=online,
                         phases=phases,
@@ -421,7 +431,8 @@ def execute(
                                         (source / "metrics.json").read_text()
                                     )
                                     for repo, source in sources.items()
-                                }
+                                },
+                                rows,
                             ),
                         ),
                         write_json(
@@ -1009,8 +1020,11 @@ def _execute_repository(
                         dest,
                         device=device,
                         model_cfg=model_config,
+                        batch_size=PAPER_BASELINE_BATCH_SIZE,
                         gold_supervision=training,
                         final_labels=final_labels,
+                        held_out=test,
+                        manifest=manifest,
                     )
                     return artifact_files(dest)
 

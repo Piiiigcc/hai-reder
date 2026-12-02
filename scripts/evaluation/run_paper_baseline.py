@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from haireder.data.formal import final_labels_for_manifest
 from haireder.experiments.baselines import (
     PAPER_BASELINES,
+    PAPER_BASELINE_BATCH_SIZE,
     aggregate_baseline_metrics,
     baseline_results,
     full_supervision,
@@ -39,8 +40,12 @@ def main():
     parser.add_argument(
         "--device", choices=["cpu", "cuda", "mps", "mlx"], default="cuda"
     )
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--limit", type=int, help="Diagnostic per-repository prefix")
+    parser.add_argument("--batch-size", type=int, default=PAPER_BASELINE_BATCH_SIZE)
+    parser.add_argument(
+        "--limit",
+        type=int,
+        help="Limit predictions per repository while retaining full training and held-out exclusion",
+    )
     args = parser.parse_args()
     if args.batch_size < 1 or (args.limit is not None and args.limit < 1):
         parser.error("batch size and limit must be positive")
@@ -52,7 +57,7 @@ def main():
         parser.error("unknown repository")
     cfg = (
         load_yaml("configs/models/formal_qwen_qlora.yaml")
-        if args.device == "cuda"
+        if args.device == "cuda" and args.method == "zero_shot"
         else None
     )
     identity = fingerprint(
@@ -64,6 +69,9 @@ def main():
             args.repo,
             cfg,
             manifest["artifacts"],
+            manifest["inputs"],
+            manifest.get("creation_snapshot"),
+            manifest.get("windows"),
             manifest["repository_label_definitions"],
             final_labels,
             implementation_hash(),
@@ -93,6 +101,8 @@ def main():
                             model_cfg=cfg,
                             batch_size=args.batch_size,
                             test_total=len(parts["test"]),
+                            held_out=parts["test"],
+                            manifest=manifest,
                             final_labels=final_labels,
                             gold_supervision=(
                                 full_supervision(parts)
@@ -125,12 +135,16 @@ def main():
                             ),
                         )
                     return [
-                        directory / name
-                        for name in (
-                            "predictions.jsonl",
-                            "metrics.json",
-                            "supervision.json",
-                        )
+                        directory / "predictions.jsonl",
+                        directory / "metrics.json",
+                        directory / "supervision.json",
+                        *sorted(
+                            p
+                            for p in (directory / "training").rglob("*")
+                            if p.is_file()
+                            and p.name
+                            not in {".run.lock", ".pending_compute_seconds.json"}
+                        ),
                     ]
 
                 stages.run(repo, "baselines", identity, execute)
@@ -138,7 +152,9 @@ def main():
                 metrics[repo] = json.loads((directory / "metrics.json").read_text())
                 details[repo] = json.loads((directory / "supervision.json").read_text())
         write_jsonl(args.out / "predictions.jsonl", predictions)
-        write_json(args.out / "metrics.json", aggregate_baseline_metrics(metrics))
+        write_json(
+            args.out / "metrics.json", aggregate_baseline_metrics(metrics, predictions)
+        )
         write_json(args.out / "supervision.json", details)
     return 0
 
